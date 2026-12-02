@@ -323,6 +323,8 @@ namespace AutoDLWatch
     internal sealed class StockTree : TreeView
     {
         private const int DetailCount = 3;
+        private const int WmLeftButtonDown = 0x0201;
+        private const int WmLeftButtonDoubleClick = 0x0203;
         private readonly int dpi;
         private readonly Dictionary<string, HostStock> marketByKey = new Dictionary<string, HostStock>(StringComparer.Ordinal);
 
@@ -337,7 +339,6 @@ namespace AutoDLWatch
             ItemHeight = Math.Max(Font.Height + Pixels(4), Pixels(24));
             DoubleBuffered = true;
             AccessibleName = "GPU 实例库存及主机配置";
-            NodeMouseClick += HandleNodeMouseClick;
         }
 
         internal void ShowStock(HostStock[] market, HostStock existing, string existingName)
@@ -463,38 +464,25 @@ namespace AutoDLWatch
             }
         }
 
-        protected override void OnKeyDown(KeyEventArgs e)
+        protected override void WndProc(ref Message message)
         {
-            base.OnKeyDown(e);
-            if (e.KeyCode == Keys.Enter && SelectedNode != null && SelectedNode.Level == 0)
+            if (message.Msg == WmLeftButtonDown || message.Msg == WmLeftButtonDoubleClick)
             {
-                Toggle(SelectedNode);
-                e.Handled = true;
-                e.SuppressKeyPress = true;
+                long point = message.LParam.ToInt64();
+                var hit = HitTest(unchecked((short)point), unchecked((short)(point >> 16)));
+                if ((hit.Location & TreeViewHitTestLocations.PlusMinus) == 0)
+                {
+                    if (message.Msg == WmLeftButtonDoubleClick)
+                        return;
+                    if (hit.Node != null)
+                    {
+                        Focus();
+                        SelectedNode = hit.Node;
+                        return;
+                    }
+                }
             }
-        }
-
-        private void HandleNodeMouseClick(object sender, TreeNodeMouseClickEventArgs e)
-        {
-            if (e.Button != MouseButtons.Left || e.Node == null || e.Node.Level != 0)
-                return;
-
-            TreeViewHitTestInfo hit = HitTest(e.Location);
-            if ((hit.Location & (TreeViewHitTestLocations.PlusMinus |
-                TreeViewHitTestLocations.Image | TreeViewHitTestLocations.StateImage)) != 0)
-                return;
-
-            if (!Object.ReferenceEquals(SelectedNode, e.Node))
-                SelectedNode = e.Node;
-            Toggle(e.Node);
-        }
-
-        private void Toggle(TreeNode node)
-        {
-            if (node.IsExpanded)
-                node.Collapse();
-            else
-                node.Expand();
+            base.WndProc(ref message);
         }
 
         private static StockRow CreateRow(HostStock stock, bool isExisting, string existingName,
@@ -519,7 +507,7 @@ namespace AutoDLWatch
             parts.Add("空闲 " + stock.IdleCards.ToString(CultureInfo.CurrentCulture) + " 张");
             decimal? price = isExisting ? stock.InstanceHourlyTotal : stock.ListedHourlyPerCard;
             if (price.HasValue)
-                parts.Add("¥" + price.Value.ToString("0.###", CultureInfo.CurrentCulture) + (isExisting ? "/小时" : "/卡·小时"));
+                parts.Add(FormatHourlyPrices(price.Value, perCard: !isExisting));
             else if (!isExisting)
                 parts.Add("参考价暂缺");
 
@@ -537,6 +525,12 @@ namespace AutoDLWatch
                     " / 总数 " + total
             };
             return new StockRow(uniqueKey, String.Join(" · ", parts), details);
+        }
+
+        internal static string FormatHourlyPrices(decimal price, bool perCard)
+        {
+            return String.Format(CultureInfo.CurrentCulture, "会员参考价 ¥{0:0.###}（9.5折） · 原价 ¥{1:0.###}{2}",
+                HourlyQuote.EstimateMemberRate(price), price, perCard ? "/卡·小时" : "/小时");
         }
 
         private static string FormatGiB(long? bytes)

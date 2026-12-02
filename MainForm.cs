@@ -27,9 +27,19 @@ namespace AutoDLWatch
         private readonly CheckBox subAccount = Check("子账号");
         private readonly CheckBox marketEnabled = Check("监控市场");
         private readonly CheckBox existingEnabled = Check("监控已有实例");
+        private readonly CheckBox noGpuStartup = Check("无卡开机");
         private readonly MultiSelectButton gpu;
         private readonly MultiSelectButton region;
         private readonly StockTree stockTree;
+        private readonly TabControl queryTabs = new TabControl { Name = "queryTabs" };
+        private readonly TabPage stockTab = new TabPage("库存结果") { UseVisualStyleBackColor = true };
+        private readonly TabPage ownedTab = new TabPage("已有实例") { UseVisualStyleBackColor = true };
+        private readonly ListView ownedInstances = new ListView
+        {
+            Name = "ownedInstances", View = View.Details, FullRowSelect = true, MultiSelect = false,
+            HideSelection = false, ShowItemToolTips = true, HeaderStyle = ColumnHeaderStyle.Nonclickable
+        };
+        private readonly Label ownedHint = MessageLabel();
         private readonly ComboBox existing = SelectBox("已有实例");
         private readonly NumericUpDown marketCards = NumberBox(1, 64, "租用卡数");
         private readonly NumericUpDown existingCards = NumberBox(1, 64, "提醒卡数");
@@ -111,6 +121,7 @@ namespace AutoDLWatch
             rentAndStart.Name = "rentAndStart";
             startExisting = ActionButton("开机…", async () => await OpenExistingStartupAsync(), 75);
             startExisting.Name = "startExisting";
+            noGpuStartup.Name = "noGpuStartup";
             AcceptButton = start;
 
             taskbarAlert = new TaskbarAlert(this);
@@ -118,6 +129,7 @@ namespace AutoDLWatch
             regionDebounce.Tick += async (sender, args) => await RefreshRegionGpuChoicesAsync();
             region.SelectionChanged += (sender, args) => RequestRegionModelRefresh();
             stockTree.AfterSelect += (sender, args) => UpdateBillingButtons();
+            queryTabs.SelectedIndexChanged += (sender, args) => UpdateBillingButtons();
             marketEnabled.CheckedChanged += async (sender, args) =>
             {
                 SetRow(marketResult, marketEnabled.Checked ? "待查询" : "未启用");
@@ -136,8 +148,16 @@ namespace AutoDLWatch
             {
                 var selected = existing.SelectedItem as ExistingInstance;
                 if (!bindingInstances && selected != null)
+                {
                     SetNumber(existingCards, selected.Cards);
+                    SyncOwnedSelection();
+                }
                 UpdateBillingButtons();
+            };
+            ownedInstances.ItemSelectionChanged += (sender, args) =>
+            {
+                if (!bindingInstances && args.IsSelected && ownedInstances.Enabled)
+                    existing.SelectedIndex = args.ItemIndex;
             };
             token.TextChanged += (sender, args) => AccountChanged();
             subAccount.CheckedChanged += (sender, args) => AccountChanged();
@@ -216,7 +236,11 @@ namespace AutoDLWatch
             root.Controls.Add(Section("租用新实例 · 按量计费", marketOptions, marketEnabled), 0, 2);
 
             var instances = Grid(1, Stretch(), Fit(), Fit(), Fit(), Fit());
-            instances.Controls.AddRange(new Control[] { existing, Caption("提醒卡数"), existingCards, refreshInstances, startExisting });
+            var powerOptions = Grid(2, Fit());
+            powerOptions.Controls.Add(startExisting, 0, 0);
+            noGpuStartup.Margin = Spacing(0, 4, 0, 0);
+            powerOptions.Controls.Add(noGpuStartup, 0, 1);
+            instances.Controls.AddRange(new Control[] { existing, Caption("提醒卡数"), existingCards, refreshInstances, powerOptions });
             root.Controls.Add(Section("已有容器实例", instances, existingEnabled), 0, 3);
 
             foreach (Label label in new[] { status, marketResult, existingResult, lastMatch })
@@ -225,14 +249,36 @@ namespace AutoDLWatch
             results.Name = "resultsGrid";
             results.Controls.AddRange(new Control[] { Caption("新租用"), marketResult, Caption("已有实例"), existingResult });
             var inventory = Grid(2, Stretch());
+            inventory.AutoSize = false;
+            inventory.Padding = Spacing(4, 3, 4, 3);
+            inventory.RowStyles[1] = new RowStyle(SizeType.Percent, 100F);
             inventory.Controls.Add(results, 0, 0);
-            stockTree.Dock = DockStyle.Top;
-            stockTree.Height = Pixels(105);
+            stockTree.Dock = DockStyle.Fill;
             stockTree.Margin = Spacing(0, 5, 0, 0);
             stockTree.Visible = false;
             inventory.Controls.Add(stockTree, 0, 1);
+            stockTab.Controls.Add(inventory);
+
+            ownedHint.Text = "点「读取实例」查看账号里的普通容器。";
+            ownedHint.Padding = Spacing(10, 0, 10, 0);
+            ownedInstances.Dock = DockStyle.Fill;
+            ownedInstances.Visible = false;
+            ownedInstances.Columns.Add("实例名称", Pixels(124));
+            ownedInstances.Columns.Add("会员参考价", Pixels(92));
+            ownedInstances.Columns.Add("原价", Pixels(82));
+            ownedInstances.Columns.Add("GPU / 卡数", Pixels(100));
+            ownedInstances.Columns.Add("地区 / 主机", Pixels(86));
+            ownedInstances.Columns.Add("状态", Pixels(58));
+            ownedTab.Padding = Spacing(4, 4, 4, 4);
+            ownedTab.Controls.Add(ownedInstances);
+            ownedTab.Controls.Add(ownedHint);
+
+            queryTabs.Dock = DockStyle.Top;
+            queryTabs.Height = Pixels(176);
+            queryTabs.Margin = Padding.Empty;
+            queryTabs.TabPages.AddRange(new[] { stockTab, ownedTab });
             rentAndStart.Margin = Padding.Empty;
-            root.Controls.Add(Section("最近查询", inventory, rentAndStart), 0, 4);
+            root.Controls.Add(Section("最近查询", queryTabs, rentAndStart), 0, 4);
 
             seconds.Margin = Spacing(0, 4, 8, 0);
             var actions = Row(Caption("轮询间隔", 7), seconds, Caption("秒", 7), start, pause);
@@ -249,7 +295,7 @@ namespace AutoDLWatch
             int heightLimit = Math.Max(Pixels(200), working.Height - Pixels(45));
             ClientSize = new Size(width, heightLimit);
             ResumeLayout(true);
-            ClientSize = new Size(width, Math.Min(heightLimit, root.Height + footer.Height + Pixels(108)));
+            ClientSize = new Size(width, Math.Min(heightLimit, root.Height + footer.Height + Pixels(18)));
             MinimumSize = SizeFromClientSize(new Size(Math.Min(width, Pixels(620)), Math.Min(ClientSize.Height, Pixels(310))));
         }
 
@@ -288,6 +334,10 @@ namespace AutoDLWatch
         private void AccountChanged()
         {
             existing.Items.Clear();
+            ownedInstances.Items.Clear();
+            ownedInstances.Visible = false;
+            ownedHint.Text = "点「读取实例」查看账号里的普通容器。";
+            ownedHint.Visible = true;
             RequestRegionModelRefresh();
         }
 
@@ -396,13 +446,14 @@ namespace AutoDLWatch
                 string authorization = AutoDlClient.ReadToken(token.Text);
                 SetStatus("正在读取当前账号的普通容器实例…");
                 var list = await LoadInstancesAsync(authorization, cancellation);
+                queryTabs.SelectedTab = ownedTab;
                 if (list.Length == 0)
                 {
                     SetStatus("当前账号没有可读取的普通容器实例。");
                     return;
                 }
                 existingEnabled.Checked = true;
-                SetStatus("已读取 " + list.Length + " 个普通容器实例，请选择要监控的实例。");
+                SetStatus("已读取 " + list.Length + " 个普通容器实例，可在下方选择。");
             });
         }
 
@@ -414,22 +465,65 @@ namespace AutoDLWatch
             ExistingInstance[] list = await api.GetInstancesAsync(subAccount.Checked, authorization, cancellation);
             cancellation.ThrowIfCancellationRequested();
             bindingInstances = true;
+            ownedInstances.BeginUpdate();
             try
             {
                 existing.Items.Clear();
                 existing.Items.AddRange(list);
+                ownedInstances.Items.Clear();
+                foreach (ExistingInstance item in list)
+                {
+                    var row = new ListViewItem(item.Name) { ToolTipText = item.ToString() };
+                    decimal? member = item.HourlyRate.HasValue ? (decimal?)HourlyQuote.EstimateMemberRate(item.HourlyRate.Value) : null;
+                    row.SubItems.Add(OwnedHourlyRate(member));
+                    row.SubItems.Add(OwnedHourlyRate(item.HourlyRate));
+                    row.SubItems.Add(item.Gpu.Length == 0 ? "—" : item.Gpu + " × " + item.Cards);
+                    row.SubItems.Add(item.Location.Length == 0 ? "—" : item.Location);
+                    row.SubItems.Add(InstanceStatus(item.Status));
+                    ownedInstances.Items.Add(row);
+                }
+                ownedInstances.Visible = list.Length > 0;
+                ownedHint.Text = "当前账号没有普通容器实例。";
+                ownedHint.Visible = list.Length == 0;
                 var selected = list.FirstOrDefault(item => item.Id == previousId);
                 if (selected == null && String.IsNullOrEmpty(previousId) && list.Length == 1)
                     selected = list[0];
                 existing.SelectedItem = selected;
                 if (selected != null)
                     SetNumber(existingCards, selected.Id == previousId ? previousCards : selected.Cards);
+                SyncOwnedSelection();
             }
             finally
             {
+                ownedInstances.EndUpdate();
                 bindingInstances = false;
             }
             return list;
+        }
+
+        private void SyncOwnedSelection()
+        {
+            int index = existing.SelectedIndex;
+            if (index >= 0 && index < ownedInstances.Items.Count)
+                ownedInstances.Items[index].Selected = true;
+        }
+
+        private static string OwnedHourlyRate(decimal? rate)
+        {
+            return rate.HasValue ? "¥" + rate.Value.ToString("0.###") + "/小时" : "—";
+        }
+
+        private static string InstanceStatus(string state)
+        {
+            switch (state)
+            {
+                case "running": return "运行中";
+                case "shutdown": return "已关机";
+                case "starting": return "开机中";
+                case "shutting_down": return "关机中";
+                case "creating": return "创建中";
+                default: return String.IsNullOrEmpty(state) ? "未知" : state;
+            }
         }
 
         private Task StartAsync()
@@ -468,6 +562,8 @@ namespace AutoDLWatch
                 }
 
                 cancellation.ThrowIfCancellationRequested();
+                if (marketEnabled.Checked)
+                    queryTabs.SelectedTab = stockTab;
                 bool settingsSaved = SaveSettings(authorization);
                 await PollAsync(authorization, models, selectedRegions, current, (int)seconds.Value,
                     (int)marketCards.Value, (int)existingCards.Value, subAccount.Checked, settingsSaved, cancellation);
@@ -572,7 +668,7 @@ namespace AutoDLWatch
                     string cards = existingStock.IdleCards.HasValue ? "空闲 " + existingStock.IdleCards.Value + " 张" : "余量未知";
                     text = current.Name + " · " + cards + " · " + existingStock.Detail;
                     if (existingStock.Host != null && existingStock.Host.InstanceHourlyTotal.HasValue)
-                        text += " · ¥" + existingStock.Host.InstanceHourlyTotal.Value.ToString("0.###") + "/小时";
+                        text += " · " + StockTree.FormatHourlyPrices(existingStock.Host.InstanceHourlyTotal.Value, perCard: false);
                     if (existingReady)
                         availableExisting = current.Name + " · " + cards;
                 }
@@ -614,10 +710,10 @@ namespace AutoDLWatch
             return RunBillingAsync(async (authorization, useSubAccount, cancellation) =>
             {
                 SetBillingStatus("正在读取当前报价和公共镜像…");
+                HourlyQuote quote = await api.GetRentalHourlyQuoteAsync(useSubAccount, authorization, host, cards, cancellation);
                 RentalImage[] images = await api.GetRentalImagesAsync(useSubAccount, authorization, host, cancellation);
                 if (images.Length == 0)
                     throw new AutoDlException("这台主机暂无可选公共镜像。可在官网查看其他镜像。");
-                decimal quote = await api.GetRentalHourlyQuoteAsync(useSubAccount, authorization, host, cards, cancellation);
                 cancellation.ThrowIfCancellationRequested();
                 RentalImage image = BillingDialogs.ConfirmNewRental(this, host, cards, quote, images);
                 if (image == null)
@@ -627,7 +723,7 @@ namespace AutoDLWatch
                 }
 
                 SetBillingStatus("正在向 AutoDL 提交租用请求…");
-                string id = await api.SubmitNewRentalAsync(useSubAccount, authorization, host, cards, image, quote, cancellation);
+                string id = await api.SubmitNewRentalAsync(useSubAccount, authorization, host, cards, image, quote.Current, cancellation);
                 cancellation.ThrowIfCancellationRequested();
                 SetBillingStatus("已提交租用请求。实例 " + id + "，可在 AutoDL 实例页查看开机进度。");
             });
@@ -638,21 +734,23 @@ namespace AutoDLWatch
             var instance = existing.SelectedItem as ExistingInstance;
             if (instance == null)
                 return Task.FromResult(false);
+            bool withoutGpu = noGpuStartup.Checked;
+            string mode = withoutGpu ? "无卡开机" : "开机";
             return RunBillingAsync(async (authorization, useSubAccount, cancellation) =>
             {
-                SetBillingStatus("正在核对实例状态、卡数和报价…");
-                StartupQuote quote = await api.GetInstanceStartupQuoteAsync(useSubAccount, authorization, instance, cancellation);
+                SetBillingStatus(withoutGpu ? "正在核对无卡开机条件…" : "正在核对实例状态、卡数和报价…");
+                StartupQuote quote = await api.GetInstanceStartupQuoteAsync(useSubAccount, authorization, instance, cancellation, withoutGpu);
                 cancellation.ThrowIfCancellationRequested();
                 if (!BillingDialogs.ConfirmInstanceStartup(this, quote))
                 {
-                    SetBillingStatus("已取消开机。");
+                    SetBillingStatus("已取消" + mode + "。");
                     return;
                 }
 
-                SetBillingStatus("正在向 AutoDL 提交开机请求…");
+                SetBillingStatus("正在向 AutoDL 提交" + mode + "请求…");
                 await api.SubmitInstanceStartupAsync(useSubAccount, authorization, instance, quote, cancellation);
                 cancellation.ThrowIfCancellationRequested();
-                SetBillingStatus("已提交「" + quote.InstanceName + "」的开机请求，可在 AutoDL 实例页查看进度。");
+                SetBillingStatus("已提交「" + quote.InstanceName + "」的" + mode + "请求，可在 AutoDL 实例页查看进度。");
             });
         }
 
@@ -764,6 +862,7 @@ namespace AutoDLWatch
             marketCards.Enabled = idle && marketEnabled.Checked;
             existing.Enabled = idle && (existingEnabled.Checked || existing.Items.Count > 0);
             existingCards.Enabled = idle && existingEnabled.Checked;
+            ownedInstances.Enabled = idle;
             start.Enabled = idle;
             start.BackColor = idle ? Accent : Color.FromArgb(219, 230, 232);
             pause.Enabled = polling && operation != null && !operation.IsCancellationRequested;
@@ -779,8 +878,11 @@ namespace AutoDLWatch
         {
             bool ready = CanStartBilling() && token.Text.Length > 0;
             HostStock host = stockTree.SelectedMarketHost;
-            rentAndStart.Enabled = ready && stockTree.Visible && host != null && host.Id.Length > 0;
+            bool viewingStock = queryTabs.SelectedTab == stockTab;
+            rentAndStart.Visible = viewingStock;
+            rentAndStart.Enabled = ready && viewingStock && host != null && host.Id.Length > 0;
             startExisting.Enabled = ready && existing.SelectedItem is ExistingInstance;
+            noGpuStartup.Enabled = startExisting.Enabled;
         }
 
         private bool SaveSettings(string authorization)

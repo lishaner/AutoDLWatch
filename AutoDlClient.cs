@@ -34,7 +34,8 @@ namespace AutoDLWatch
 
     internal sealed class ExistingInstance
     {
-        internal ExistingInstance(string id, string name, string gpu, string location, int cards, string chargeType = "", string status = "")
+        internal ExistingInstance(string id, string name, string gpu, string location, int cards, string chargeType = "", string status = "",
+            decimal? hourlyRate = null)
         {
             Id = id;
             Name = name.Length == 0 ? id : name;
@@ -43,6 +44,7 @@ namespace AutoDLWatch
             Cards = cards;
             ChargeType = chargeType;
             Status = status;
+            HourlyRate = hourlyRate;
         }
 
         internal string Id { get; private set; }
@@ -52,6 +54,7 @@ namespace AutoDLWatch
         internal int Cards { get; private set; }
         internal string ChargeType { get; private set; }
         internal string Status { get; private set; }
+        internal decimal? HourlyRate { get; private set; }
 
         public override string ToString()
         {
@@ -281,9 +284,10 @@ namespace AutoDLWatch
                         continue;
                     string location = (Text(row, "region_name") + " " + Text(row, "machine_alias")).Trim();
                     int cards = Math.Max(1, Number(row, "req_gpu_amount").GetValueOrDefault(1));
+                    string chargeType = Text(row, "charge_type");
                     instances.Add(new ExistingInstance(id, Text(row, "name"),
                         FirstText(row, "snapshot_gpu_alias_name", "user_define_gpu_name"), location, cards,
-                        Text(row, "charge_type"), Text(row, "status")));
+                        chargeType, Text(row, "status"), chargeType == "payg" ? YuanPrice(row, "payg_price") : null));
                 }
                 if (index >= Number(page, "max_page").GetValueOrDefault(index))
                     return instances.ToArray();
@@ -348,7 +352,7 @@ namespace AutoDLWatch
         private static bool CanRent(IDictionary<string, object> row, int idle, int cards, string gpu, string[] signs)
         {
             string sign = Text(row, "region_sign");
-            string model = Text(row, "gpu_name");
+            string model = FirstText(row, "gpu_name", "gpu_type_name");
             if ((sign.Length > 0 && !signs.Contains(sign, StringComparer.OrdinalIgnoreCase))
                 || (model.Length > 0 && !String.Equals(model, gpu, StringComparison.OrdinalIgnoreCase)))
                 return false;
@@ -435,18 +439,25 @@ namespace AutoDLWatch
         }
 
         private async Task<IDictionary<string, object>> QueryMachinesAsync(bool subAccount, string token, string[] gpus,
-            string[] signs, int cards, int page, CancellationToken cancellation)
+            string[] signs, int cards, int page, CancellationToken cancellation, string machineId = null)
         {
-            return Map(await CallAsync(AccountPath(subAccount, "/user/machine/list"), token, new
+            var filters = new Dictionary<string, object>
             {
-                charge_type = "payg",
-                default_order = true,
-                gpu_idle_num = cards,
-                gpu_type_name = gpus,
-                page_index = page,
-                page_size = 90,
-                region_sign_list = signs
-            }, cancellation).ConfigureAwait(false));
+                { "charge_type", "payg" },
+                { "default_order", true },
+                { "gpu_idle_num", cards },
+                { "gpu_type_name", gpus },
+                { "page_index", page },
+                { "page_size", 90 },
+                { "region_sign_list", signs }
+            };
+            if (machineId != null)
+            {
+                filters["machine_id"] = machineId;
+                filters["region_sign"] = "";
+                filters["page_size"] = 10;
+            }
+            return Map(await CallAsync(AccountPath(subAccount, "/user/machine/list"), token, filters, cancellation).ConfigureAwait(false));
         }
 
         private static string AccountPath(bool subAccount, string path)

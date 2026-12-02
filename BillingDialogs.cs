@@ -8,7 +8,7 @@ namespace AutoDLWatch
     internal static class BillingDialogs
     {
         internal static RentalImage ConfirmNewRental(Form owner, HostStock host, int cards,
-            decimal hourlyTotal, RentalImage[] images)
+            HourlyQuote quote, RentalImage[] images)
         {
             if (host == null || images == null || images.Length == 0)
                 return null;
@@ -27,7 +27,7 @@ namespace AutoDLWatch
                 layout.AddDetail(details, "主机", Display(host.Name, "未知主机"));
                 layout.AddDetail(details, "型号与卡数", String.Format(CultureInfo.CurrentCulture,
                     "{0} × {1} 张", Display(host.Gpu, "未知型号"), cards));
-                layout.AddDetail(details, "报价", FormatRate(hourlyTotal));
+                AddPrices(layout, details, quote, fixedRate: false);
                 layout.AddControl(details);
 
                 layout.AddHeading("公共镜像");
@@ -58,28 +58,45 @@ namespace AutoDLWatch
             if (quote == null)
                 return false;
 
-            using (DialogLayout layout = new DialogLayout(owner, "确认已有实例开机", "确认开机"))
+            string title = quote.WithoutGpu ? "确认无卡开机" : "确认已有实例开机";
+            using (DialogLayout layout = new DialogLayout(owner, title, quote.WithoutGpu ? "确认无卡开机" : "确认开机"))
             {
-                layout.AddHeading("确认后将为已有实例开通 GPU，开机后会产生费用。");
+                layout.AddHeading(quote.WithoutGpu ? "无卡模式使用 0 张 GPU、0.5 核 CPU 和 2 GB 内存。"
+                    : "确认后将为已有实例分配 GPU，开机后开始计费。");
 
                 TableLayoutPanel details = layout.CreateDetailsTable();
                 layout.AddDetail(details, "实例", Display(quote.InstanceName, quote.InstanceId));
                 if (!String.IsNullOrWhiteSpace(quote.InstanceId) &&
                     !String.Equals(quote.InstanceName, quote.InstanceId, StringComparison.Ordinal))
                     layout.AddDetail(details, "实例 ID", quote.InstanceId);
-                layout.AddDetail(details, "GPU 型号", Display(quote.Gpu, "未知型号"));
-                layout.AddDetail(details, "需开卡数", String.Format(CultureInfo.CurrentCulture,
-                    "{0} 张", quote.RequiredCards));
-                layout.AddDetail(details, "报价", FormatRate(quote.HourlyTotal));
+                if (!quote.WithoutGpu)
+                {
+                    layout.AddDetail(details, "GPU 与卡数", String.Format(CultureInfo.CurrentCulture,
+                        "{0} × {1} 张", Display(quote.Gpu, "未知型号"), quote.RequiredCards));
+                }
+                AddPrices(layout, details, new HourlyQuote(quote.HourlyTotal, quote.HourlyTotal), fixedRate: quote.WithoutGpu);
                 layout.AddControl(details);
 
-                layout.AddNote("请核对实例和小时价，费用以 AutoDL 账单为准。");
+                layout.AddNote(quote.WithoutGpu ? "无卡模式按 AutoDL 的统一费率计费。" : "请核对实例和小时价，费用以 AutoDL 账单为准。");
                 layout.ConfirmButton.Click += delegate
                 {
                     layout.DialogResult = DialogResult.OK;
                 };
                 return layout.Show(owner) == DialogResult.OK;
             }
+        }
+
+        private static void AddPrices(DialogLayout layout, TableLayoutPanel details, HourlyQuote quote, bool fixedRate)
+        {
+            decimal member = fixedRate ? quote.Original : HourlyQuote.EstimateMemberRate(quote.Original);
+            bool memberIsCurrent = member == quote.Current;
+            bool originalIsCurrent = quote.Original == quote.Current;
+            const string confirmed = "（本次报价）";
+            layout.AddDetail(details, memberIsCurrent ? "会员价" : "会员参考价",
+                FormatRate(member) + (memberIsCurrent ? confirmed : "（9.5折）"), emphasize: true);
+            layout.AddDetail(details, "原价", FormatRate(quote.Original) + (originalIsCurrent && !memberIsCurrent ? confirmed : ""));
+            if (!memberIsCurrent && !originalIsCurrent)
+                layout.AddDetail(details, "本次报价", FormatRate(quote.Current));
         }
 
         private static string FormatRate(decimal amount)
@@ -100,17 +117,21 @@ namespace AutoDLWatch
             private readonly FlowLayoutPanel footer;
             private readonly ToolTip imageToolTip;
             private readonly Font boldFont;
+            private readonly Font memberFont;
             private readonly int dpi;
             private readonly int contentWidth;
+            private readonly int maximumHeight;
+            private readonly int fixedHeight;
 
             internal DialogLayout(Form owner, string title, string confirmText)
             {
                 dpi = GetDpi(owner);
                 Rectangle workArea = GetWorkingArea(owner);
-                int width = Math.Max(1, Math.Min(Scale(560), workArea.Width - Scale(48)));
-                int height = Math.Max(1, Math.Min(Scale(440), workArea.Height - Scale(48)));
+                int width = Math.Max(1, Math.Min(Scale(480), workArea.Width - Scale(48)));
+                maximumHeight = Math.Max(1, workArea.Height - Scale(48));
                 int padding = Scale(14);
-                int footerHeight = Scale(52);
+                int footerHeight = Scale(48);
+                fixedHeight = padding * 2 + footerHeight;
 
                 form = new Form
                 {
@@ -123,10 +144,10 @@ namespace AutoDLWatch
                     ShowInTaskbar = false,
                     AutoScaleMode = AutoScaleMode.None,
                     Font = owner == null ? SystemFonts.MessageBoxFont : owner.Font,
-                    ClientSize = new Size(width, height),
-                    MinimumSize = new Size(Math.Min(width, Scale(360)), Math.Min(height, Scale(300)))
+                    ClientSize = new Size(width, Math.Min(Scale(380), maximumHeight))
                 };
                 boldFont = new Font(form.Font, FontStyle.Bold);
+                memberFont = new Font(form.Font.FontFamily, form.Font.Size + 1F, FontStyle.Bold, form.Font.Unit);
 
                 TableLayoutPanel root = new TableLayoutPanel
                 {
@@ -147,7 +168,7 @@ namespace AutoDLWatch
                     Margin = Padding.Empty,
                     Padding = Padding.Empty
                 };
-                contentWidth = Math.Max(Scale(280), width - (padding * 2) - Scale(32));
+                contentWidth = Math.Max(1, width - (padding * 2) - Scale(22));
                 content = new FlowLayoutPanel
                 {
                     AutoSize = true,
@@ -223,12 +244,12 @@ namespace AutoDLWatch
                     Margin = new Padding(0, 0, 0, Scale(12)),
                     Padding = Padding.Empty
                 };
-                table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Scale(108)));
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Scale(116)));
                 table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
                 return table;
             }
 
-            internal void AddDetail(TableLayoutPanel table, string label, string value)
+            internal void AddDetail(TableLayoutPanel table, string label, string value, bool emphasize = false)
             {
                 int row = table.RowCount++;
                 table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -243,13 +264,16 @@ namespace AutoDLWatch
                 Label detail = new Label
                 {
                     AutoSize = true,
-                    MaximumSize = new Size(Math.Max(Scale(120), contentWidth - Scale(128)), 0),
+                    MaximumSize = new Size(Math.Max(1, contentWidth - Scale(126)), 0),
                     Text = value ?? "",
                     Margin = new Padding(0, Scale(3), 0, Scale(7)),
                     Anchor = AnchorStyles.Top | AnchorStyles.Left
                 };
-                if (String.Equals(label, "报价", StringComparison.Ordinal))
-                    detail.Font = boldFont;
+                if (emphasize)
+                {
+                    key.Font = memberFont;
+                    detail.Font = memberFont;
+                }
                 table.Controls.Add(key, 0, row);
                 table.Controls.Add(detail, 1, row);
             }
@@ -332,6 +356,8 @@ namespace AutoDLWatch
 
             internal DialogResult Show(Form owner)
             {
+                int desiredHeight = content.GetPreferredSize(new Size(contentWidth, 0)).Height + fixedHeight;
+                form.ClientSize = new Size(form.ClientSize.Width, Math.Min(maximumHeight, Math.Max(Scale(160), desiredHeight)));
                 return owner == null ? form.ShowDialog() : form.ShowDialog(owner);
             }
 
@@ -340,6 +366,7 @@ namespace AutoDLWatch
                 imageToolTip.Dispose();
                 form.Dispose();
                 boldFont.Dispose();
+                memberFont.Dispose();
             }
 
             private Button CreateButton(string text, int width, int height)

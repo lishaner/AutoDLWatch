@@ -24,15 +24,34 @@ namespace AutoDLWatch
         }
     }
 
+    internal sealed class HourlyQuote
+    {
+        internal HourlyQuote(decimal original, decimal current)
+        {
+            Original = original;
+            Current = current;
+        }
+
+        internal decimal Original { get; private set; }
+        internal decimal Current { get; private set; }
+
+        internal static decimal EstimateMemberRate(decimal original)
+        {
+            return Math.Round(original * 0.95m, 3, MidpointRounding.AwayFromZero);
+        }
+    }
+
     internal sealed class StartupQuote
     {
-        internal StartupQuote(string instanceId, string instanceName, string gpu, int requiredCards, decimal hourlyTotal)
+        internal StartupQuote(string instanceId, string instanceName, string gpu, int requiredCards, decimal hourlyTotal,
+            bool withoutGpu = false)
         {
             InstanceId = instanceId;
             InstanceName = instanceName;
             Gpu = gpu;
             RequiredCards = requiredCards;
             HourlyTotal = hourlyTotal;
+            WithoutGpu = withoutGpu;
         }
 
         internal string InstanceId { get; private set; }
@@ -40,10 +59,13 @@ namespace AutoDLWatch
         internal string Gpu { get; private set; }
         internal int RequiredCards { get; private set; }
         internal decimal HourlyTotal { get; private set; }
+        internal bool WithoutGpu { get; private set; }
     }
 
     internal sealed partial class AutoDlClient
     {
+        private const decimal NoGpuHourlyRate = 0.10m;
+
         internal async Task<RentalImage[]> GetRentalImagesAsync(bool subAccount, string token, HostStock host, CancellationToken cancellation)
         {
             string machineId = RentalMachineId(host);
@@ -67,21 +89,29 @@ namespace AutoDLWatch
             return images.GroupBy(image => image.Id, StringComparer.Ordinal).Select(group => group.First()).ToArray();
         }
 
-        internal async Task<decimal> GetRentalHourlyQuoteAsync(bool subAccount, string token, HostStock host, int cards,
+        internal async Task<HourlyQuote> GetRentalHourlyQuoteAsync(bool subAccount, string token, HostStock host, int cards,
             CancellationToken cancellation)
         {
             string machineId = RentalMachineId(host);
             if (cards < 1)
                 throw new AutoDlException("请输入需要租用的卡数。");
 
-            var machine = Map(await CallAsync(AccountPath(subAccount, "/machine/detail"), token,
-                new { machine_id = machineId }, cancellation).ConfigureAwait(false));
-            string receivedId = FirstText(machine, "machine_id", "id");
-            string region = host.RegionSign.Length == 0 ? Text(machine, "region_sign") : host.RegionSign;
+            string[] signs = host.RegionSign.Length == 0 ? new string[0] : new[] { host.RegionSign };
+            var page = await QueryMachinesAsync(subAccount, token, new[] { host.Gpu }, signs, 0, 1, cancellation, machineId)
+                .ConfigureAwait(false);
+            var machine = Listing(page).FirstOrDefault(row =>
+                FirstText(row, "machine_id", "machine_uuid", "id", "uuid") == machineId);
+            if (machine == null)
+                throw new AutoDlException("所选主机暂时不在可租列表，请刷新库存后重新选择。");
+
             int? idle = Number(machine, "gpu_idle_num");
-            if ((receivedId.Length > 0 && receivedId != machineId) || !idle.HasValue || idle.Value < cards
-                || !CanRent(machine, idle.Value, cards, host.Gpu, new[] { region }))
-                throw new AutoDlException("该主机的空闲卡或租用条件已变化，请刷新后重新选择。");
+            if (!idle.HasValue)
+                throw new AutoDlException("AutoDL 未返回这台主机的空闲卡数，请刷新后重试。");
+            if (idle.Value < cards)
+                throw new AutoDlException("所选主机当前空闲 " + idle.Value + " 张卡，少于所选的 " + cards + " 张。");
+            string region = host.RegionSign.Length == 0 ? Text(machine, "region_sign") : host.RegionSign;
+            if (!CanRent(machine, idle.Value, cards, host.Gpu, new[] { region }))
+                throw new AutoDlException("所选主机的型号、地区或起租条件已变化，请刷新后重新选择。");
 
             var quote = Map(await CallAsync(AccountPath(subAccount, "/order/price/preview"), token,
                 PaygPricePayload(machineId, cards), cancellation).ConfigureAwait(false));
@@ -101,10 +131,10 @@ namespace AutoDLWatch
                     decimal? origin = YuanPrice(row, "origin_price");
                     decimal? reduction = YuanPrice(row, "total_reduction");
                     if (origin == listed && reduction.HasValue && reduction.Value < listed.Value)
-                        return listed.Value - reduction.Value;
+                        return new HourlyQuote(listed.Value, listed.Value - reduction.Value);
                 }
             }
-            return listed.Value;
+            return new HourlyQuote(listed.Value, listed.Value);
         }
 
         internal async Task<string> SubmitNewRentalAsync(bool subAccount, string token, HostStock host, int cards,
@@ -112,8 +142,8 @@ namespace AutoDLWatch
         {
             if (image == null || String.IsNullOrWhiteSpace(image.Id))
                 throw new AutoDlException("请先选择一个公共镜像。");
-            decimal currentPrice = await GetRentalHourlyQuoteAsync(subAccount, token, host, cards, cancellation).ConfigureAwait(false);
-            RequireConfirmedQuote(currentPrice, confirmedHourlyTotal);
+            HourlyQuote current = await GetRentalHourlyQuoteAsync(subAccount, token, host, cards, cancellation).ConfigureAwait(false);
+            RequireConfirmedQuote(current.Current, confirmedHourlyTotal);
             string machineId = RentalMachineId(host);
 
             object data = await SubmitBillingAsync(AccountPath(subAccount, "/order/instance/create/payg"), token, new
@@ -141,7 +171,7 @@ namespace AutoDLWatch
         }
 
         internal async Task<StartupQuote> GetInstanceStartupQuoteAsync(bool subAccount, string token, ExistingInstance instance,
-            CancellationToken cancellation)
+            CancellationToken cancellation, bool withoutGpu = false)
         {
             if (instance == null || String.IsNullOrWhiteSpace(instance.Id))
                 throw new AutoDlException("请先选择要开机的已有实例。");
@@ -164,8 +194,16 @@ namespace AutoDLWatch
             }
             if (chargeType != "payg")
                 throw new AutoDlException("应用内开机适用于按量计费的普通容器实例。");
-            if (state != "shutdown")
+            bool ready = state == "shutdown" || (withoutGpu && new[] { "shutdown_by_starting_error", "shutdown_by_running_error",
+                "oss_merged", "created", "created_clone_success" }.Contains(state));
+            if (!ready)
                 throw new AutoDlException("请确认该实例已关机。可以在 AutoDL 实例页查看当前状态。");
+
+            string name = Text(detail, "name");
+            if (name.Length == 0)
+                name = instance.Name;
+            if (withoutGpu)
+                return new StartupQuote(instance.Id, name, "", 0, NoGpuHourlyRate, withoutGpu: true);
 
             int? cards = Number(detail, "req_gpu_amount");
             object machineData;
@@ -179,10 +217,8 @@ namespace AutoDLWatch
             decimal? price = YuanPrice(snapshot, "payg_price");
             if (!price.HasValue)
                 throw new AutoDlException("AutoDL 未返回可确认的实例小时价，请在官网核对。");
-            string name = Text(detail, "name");
             string model = FirstText(snapshot, "snapshot_gpu_alias_name", "gpu_name");
-            return new StartupQuote(instance.Id, name.Length == 0 ? instance.Name : name,
-                model.Length == 0 ? instance.Gpu : model, cards.Value, price.Value);
+            return new StartupQuote(instance.Id, name, model.Length == 0 ? instance.Gpu : model, cards.Value, price.Value);
         }
 
         internal async Task SubmitInstanceStartupAsync(bool subAccount, string token, ExistingInstance instance, StartupQuote quote,
@@ -190,12 +226,15 @@ namespace AutoDLWatch
         {
             if (quote == null || instance == null || quote.InstanceId != instance.Id)
                 throw new AutoDlException("请重新核对并确认要开机的实例。");
-            StartupQuote latest = await GetInstanceStartupQuoteAsync(subAccount, token, instance, cancellation).ConfigureAwait(false);
+            StartupQuote latest = await GetInstanceStartupQuoteAsync(subAccount, token, instance, cancellation, quote.WithoutGpu).ConfigureAwait(false);
             if (quote.RequiredCards != latest.RequiredCards || !String.Equals(quote.Gpu, latest.Gpu, StringComparison.OrdinalIgnoreCase))
                 throw new AutoDlException("实例配置已变更，请重新确认开机。");
             RequireConfirmedQuote(latest.HourlyTotal, quote.HourlyTotal);
-            await SubmitBillingAsync(AccountPath(subAccount, "/instance/power_on"), token,
-                new { instance_uuid = instance.Id }, cancellation).ConfigureAwait(false);
+            string path = AccountPath(subAccount, "/instance/power_on");
+            if (quote.WithoutGpu)
+                await SubmitBillingAsync(path, token, new { instance_uuid = instance.Id, payload = "non_gpu" }, cancellation).ConfigureAwait(false);
+            else
+                await SubmitBillingAsync(path, token, new { instance_uuid = instance.Id }, cancellation).ConfigureAwait(false);
         }
 
         private async Task<object> SubmitBillingAsync(string path, string token, object payload, CancellationToken cancellation)
@@ -217,6 +256,8 @@ namespace AutoDLWatch
                         throw new AutoDlException("AutoDL 余额不足，请在官网核对账户余额。");
                     case "TORealName":
                         throw new AutoDlException("AutoDL 要求先完成实名认证，请打开官网处理。");
+                    case "WrongStartMode":
+                        throw new AutoDlException("AutoDL 拒绝了所选开机模式，请在官网核对实例状态和当前无卡实例。");
                     case "OrderUnpaidMoreThanThree":
                         throw new AutoDlException("AutoDL 拒绝了新订单，请先在官网处理未支付订单。");
                 }
