@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Security;
 using System.Security.Cryptography;
@@ -7,30 +8,6 @@ using System.Web.Script.Serialization;
 
 namespace AutoDLWatch
 {
-    public sealed class AppSettings
-    {
-        public AppSettings()
-        {
-            WatchMarket = true;
-            Interval = PollBackoff.DefaultSeconds;
-            MarketCards = 1;
-            InstanceCards = 1;
-        }
-
-        public bool WatchMarket { get; set; }
-        public bool WatchInstance { get; set; }
-        public string Gpu { get; set; }
-        public string Region { get; set; }
-        public string[] Gpus { get; set; }
-        public string[] Regions { get; set; }
-        public string InstanceId { get; set; }
-        public int MarketCards { get; set; }
-        public int InstanceCards { get; set; }
-        public int Interval { get; set; }
-        public bool SubAccount { get; set; }
-        public string ProtectedToken { get; set; }
-    }
-
     internal sealed class SettingsStore
     {
         private readonly string path;
@@ -47,17 +24,17 @@ namespace AutoDLWatch
             this.path = path;
         }
 
-        internal AppSettings Load(out string token, out string warning)
+        internal string LoadToken(out string warning)
         {
-            token = "";
             warning = null;
             if (!File.Exists(path))
-                return new AppSettings();
+                return "";
 
-            AppSettings settings;
+            IDictionary<string, object> settings;
             try
             {
-                settings = serializer.Deserialize<AppSettings>(File.ReadAllText(path, Encoding.UTF8));
+                settings = serializer.DeserializeObject(File.ReadAllText(path, Encoding.UTF8))
+                    as IDictionary<string, object>;
                 if (settings == null)
                     throw new InvalidOperationException();
             }
@@ -66,31 +43,43 @@ namespace AutoDLWatch
                 if (!(error is IOException || error is UnauthorizedAccessException || error is SecurityException
                     || error is InvalidOperationException || error is ArgumentException))
                     throw;
-                warning = "读取本机设置失败，请重新选择监控条件。";
-                return new AppSettings();
+                warning = "读取本机令牌失败，请重新粘贴。";
+                return "";
             }
 
-            if (String.IsNullOrEmpty(settings.ProtectedToken))
-                return settings;
+            object protectedToken;
+            if (!settings.TryGetValue("ProtectedToken", out protectedToken) || protectedToken == null)
+                return "";
+
+            string encryptedValue = protectedToken as string;
+            if (encryptedValue == null)
+            {
+                warning = "本机保存的令牌无法读取，请重新粘贴。";
+                return "";
+            }
+            if (String.IsNullOrEmpty(encryptedValue))
+                return "";
 
             try
             {
-                byte[] encrypted = Convert.FromBase64String(settings.ProtectedToken);
-                token = Encoding.UTF8.GetString(ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser));
+                byte[] encrypted = Convert.FromBase64String(encryptedValue);
+                return Encoding.UTF8.GetString(ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser));
             }
             catch (Exception error)
             {
                 if (!(error is FormatException || error is CryptographicException))
                     throw;
                 warning = "本机保存的令牌无法读取，请重新粘贴。";
+                return "";
             }
-            return settings;
         }
 
-        internal void Save(AppSettings settings, string token)
+        internal void SaveToken(string token)
         {
-            settings.ProtectedToken = String.IsNullOrEmpty(token) ? null : Convert.ToBase64String(
+            string encryptedToken = String.IsNullOrEmpty(token) ? null : Convert.ToBase64String(
                 ProtectedData.Protect(Encoding.UTF8.GetBytes(token), null, DataProtectionScope.CurrentUser));
+            var settings = new Dictionary<string, string> { { "ProtectedToken", encryptedToken } };
+
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             string temporary = path + ".tmp";
             File.WriteAllText(temporary, serializer.Serialize(settings), new UTF8Encoding(false));

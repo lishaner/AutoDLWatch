@@ -58,7 +58,6 @@ namespace AutoDLWatch
         private readonly Button refreshInstances;
         private readonly Button rentAndStart;
         private readonly Button startExisting;
-        private readonly AppSettings settings;
 
         private RegionGroup[] regions = new RegionGroup[0];
         private string[] modelCatalog = new string[0];
@@ -76,9 +75,8 @@ namespace AutoDLWatch
         {
             this.api = api;
             this.store = store;
-            string savedToken;
-            string settingsWarning;
-            settings = store.Load(out savedToken, out settingsWarning);
+            string tokenWarning;
+            string savedToken = store.LoadToken(out tokenWarning);
 
             Text = "AutoDL 库存提醒";
             Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
@@ -98,14 +96,12 @@ namespace AutoDLWatch
 
             token.Text = savedToken;
             remember.Checked = savedToken.Length > 0;
-            subAccount.Checked = settings.SubAccount;
-            marketEnabled.Checked = settings.WatchMarket;
-            existingEnabled.Checked = settings.WatchInstance;
-            SetNumber(marketCards, settings.MarketCards);
-            SetNumber(existingCards, settings.InstanceCards);
-            SetNumber(seconds, settings.Interval);
-            SetRow(marketResult, marketEnabled.Checked ? "待查询" : "未启用");
-            SetRow(existingResult, existingEnabled.Checked ? "待查询" : "未启用");
+            marketEnabled.Checked = true;
+            SetNumber(marketCards, 1);
+            SetNumber(existingCards, 1);
+            SetNumber(seconds, PollBackoff.DefaultSeconds);
+            SetRow(marketResult, "待查询");
+            SetRow(existingResult, "未启用");
 
             start = ActionButton("开始监控", async () => await StartAsync(), 100);
             start.Name = "startMonitoring";
@@ -164,14 +160,14 @@ namespace AutoDLWatch
             remember.CheckedChanged += (sender, args) =>
             {
                 if (!remember.Checked)
-                    SaveSettings(null);
+                    SaveRememberedToken(null);
             };
             Shown += async (sender, args) =>
             {
-                if (marketEnabled.Checked && settingsWarning == null)
+                if (marketEnabled.Checked && tokenWarning == null)
                     await RefreshCatalogAsync();
             };
-            SetStatus(settingsWarning ?? "待启动。最小化后继续监控。", settingsWarning != null);
+            SetStatus(tokenWarning ?? "待启动。最小化后继续监控。", tokenWarning != null);
             UpdateControls();
         }
 
@@ -312,9 +308,8 @@ namespace AutoDLWatch
 
         private async Task LoadCatalogAsync(CancellationToken cancellation)
         {
-            string[] selectedGpus = regions.Length > 0 ? gpu.Selected :
-                settings.Gpus ?? (String.IsNullOrWhiteSpace(settings.Gpu) ? new string[0] : new[] { settings.Gpu });
-            string[] selectedAreas = regions.Length > 0 ? region.Selected : settings.Regions;
+            string[] selectedGpus = gpu.Selected;
+            string[] selectedAreas = regions.Length > 0 ? region.Selected : null;
             string[] models = await api.GetGpuModelsAsync(cancellation);
             RegionGroup[] availableRegions = await api.GetRegionsAsync(cancellation);
             cancellation.ThrowIfCancellationRequested();
@@ -324,10 +319,7 @@ namespace AutoDLWatch
             regions = availableRegions;
             modelCatalog = models;
             string[] names = regions.Select(item => item.Name).ToArray();
-            if (selectedAreas == null)
-                selectedAreas = String.IsNullOrWhiteSpace(settings.Region) || settings.Region == "全部地区"
-                    ? names : new[] { settings.Region };
-            region.SetChoices(names, selectedAreas);
+            region.SetChoices(names, selectedAreas ?? names);
             gpu.SetChoices(models, selectedGpus);
             RequestRegionModelRefresh();
         }
@@ -461,8 +453,8 @@ namespace AutoDLWatch
         private async Task<ExistingInstance[]> LoadInstancesAsync(string authorization, CancellationToken cancellation)
         {
             var previous = existing.SelectedItem as ExistingInstance;
-            string previousId = previous == null ? settings.InstanceId : previous.Id;
-            int previousCards = previous == null ? settings.InstanceCards : (int)existingCards.Value;
+            string previousId = previous == null ? null : previous.Id;
+            int previousCards = (int)existingCards.Value;
             ExistingInstance[] list = await api.GetInstancesAsync(subAccount.Checked, authorization, cancellation);
             cancellation.ThrowIfCancellationRequested();
             bindingInstances = true;
@@ -551,11 +543,6 @@ namespace AutoDLWatch
                 if (existingEnabled.Checked)
                 {
                     current = existing.SelectedItem as ExistingInstance;
-                    if (current == null && !String.IsNullOrEmpty(settings.InstanceId) && existing.Items.Count == 0)
-                    {
-                        await LoadInstancesAsync(authorization, cancellation);
-                        current = existing.SelectedItem as ExistingInstance;
-                    }
                     if (current == null)
                         throw new AutoDlException("请点击「读取实例」并选择一个已有实例。");
                 }
@@ -563,14 +550,14 @@ namespace AutoDLWatch
                 cancellation.ThrowIfCancellationRequested();
                 if (marketEnabled.Checked)
                     queryTabs.SelectedTab = stockTab;
-                bool settingsSaved = SaveSettings(authorization);
+                bool tokenSaved = SaveRememberedToken(authorization);
                 await PollAsync(authorization, models, selectedRegions, current, (int)seconds.Value,
-                    (int)marketCards.Value, (int)existingCards.Value, subAccount.Checked, settingsSaved, cancellation);
+                    (int)marketCards.Value, (int)existingCards.Value, subAccount.Checked, tokenSaved, cancellation);
             }, monitor: true);
         }
 
         private async Task PollAsync(string authorization, string[] models, RegionGroup[] selectedRegions, ExistingInstance current,
-            int interval, int marketMinimum, int existingMinimum, bool useSubAccount, bool settingsSaved, CancellationToken cancellation)
+            int interval, int marketMinimum, int existingMinimum, bool useSubAccount, bool tokenSaved, CancellationToken cancellation)
         {
             bool watchMarket = models.Length > 0;
             int failures = 0;
@@ -621,14 +608,14 @@ namespace AutoDLWatch
                 int retryAfter = Math.Max(marketError == null ? 0 : marketError.RetryAfterSeconds.GetValueOrDefault(),
                     existingError == null ? 0 : existingError.RetryAfterSeconds.GetValueOrDefault());
                 int wait = PollBackoff.NextSeconds(interval, failures, retryAfter);
-                await WaitForNextRoundAsync(wait, incomplete, settingsSaved, cancellation);
+                await WaitForNextRoundAsync(wait, incomplete, tokenSaved, cancellation);
             }
         }
 
-        private async Task WaitForNextRoundAsync(int waitSeconds, bool incomplete, bool settingsSaved, CancellationToken cancellation)
+        private async Task WaitForNextRoundAsync(int waitSeconds, bool incomplete, bool tokenSaved, CancellationToken cancellation)
         {
             string prefix = incomplete ? "查询未完成，" : "查询完成，";
-            string suffix = settingsSaved ? "" : " 本机设置保存失败。";
+            string suffix = tokenSaved ? "" : " 本机令牌更新失败。";
             long waitMilliseconds = waitSeconds * 1000L;
             var elapsed = Stopwatch.StartNew();
             while (true)
@@ -639,7 +626,7 @@ namespace AutoDLWatch
                     return;
 
                 long secondsLeft = (remaining + 999) / 1000;
-                SetStatus(prefix + secondsLeft + " 秒后刷新。" + suffix, incomplete || !settingsSaved);
+                SetStatus(prefix + secondsLeft + " 秒后刷新。" + suffix, incomplete || !tokenSaved);
                 await Task.Delay((int)Math.Min(1000, remaining), cancellation);
             }
         }
@@ -884,35 +871,18 @@ namespace AutoDLWatch
             noGpuStartup.Enabled = startExisting.Enabled;
         }
 
-        private bool SaveSettings(string authorization)
+        private bool SaveRememberedToken(string authorization)
         {
-            settings.WatchMarket = marketEnabled.Checked;
-            settings.WatchInstance = existingEnabled.Checked;
-            settings.SubAccount = subAccount.Checked;
-            if (regions.Length > 0)
-            {
-                settings.Gpus = gpu.Selected;
-                settings.Gpu = settings.Gpus.FirstOrDefault();
-                string[] selectedAreas = region.Selected;
-                bool allAreas = selectedAreas.Length == regions.Length;
-                settings.Regions = allAreas ? null : selectedAreas;
-                settings.Region = allAreas ? "全部地区" : selectedAreas.FirstOrDefault();
-            }
-            var selectedInstance = existing.SelectedItem as ExistingInstance;
-            settings.InstanceId = selectedInstance == null ? settings.InstanceId : selectedInstance.Id;
-            settings.MarketCards = (int)marketCards.Value;
-            settings.InstanceCards = (int)existingCards.Value;
-            settings.Interval = (int)seconds.Value;
             try
             {
-                store.Save(settings, remember.Checked ? authorization : null);
+                store.SaveToken(remember.Checked ? authorization : null);
                 return true;
             }
             catch (Exception error)
             {
                 if (!(error is IOException || error is UnauthorizedAccessException || error is SecurityException || error is CryptographicException))
                     throw;
-                SetStatus("无法写入本机设置。", true);
+                SetStatus("无法更新本机的令牌。", true);
                 return false;
             }
         }
@@ -968,7 +938,7 @@ namespace AutoDLWatch
                 try { authorization = AutoDlClient.ReadToken(token.Text); }
                 catch (AutoDlException) { }
             }
-            SaveSettings(authorization);
+            SaveRememberedToken(authorization);
         }
 
         protected override void WndProc(ref Message message)
