@@ -507,7 +507,7 @@ namespace AutoDLWatch
             parts.Add("空闲 " + stock.IdleCards.ToString(CultureInfo.CurrentCulture) + " 张");
             decimal? price = isExisting ? stock.InstanceHourlyTotal : stock.ListedHourlyPerCard;
             if (price.HasValue)
-                parts.Add(FormatHourlyPrices(price.Value, perCard: !isExisting));
+                parts.Add(FormatHourlyPrice(price.Value, perCard: !isExisting));
             else if (!isExisting)
                 parts.Add("参考价暂缺");
 
@@ -527,10 +527,9 @@ namespace AutoDLWatch
             return new StockRow(uniqueKey, String.Join(" · ", parts), details);
         }
 
-        internal static string FormatHourlyPrices(decimal price, bool perCard)
+        internal static string FormatHourlyPrice(decimal price, bool perCard)
         {
-            return String.Format(CultureInfo.CurrentCulture, "会员参考价 ¥{0:0.###}（9.5折） · 原价 ¥{1:0.###}{2}",
-                HourlyQuote.EstimateMemberRate(price), price, perCard ? "/卡·小时" : "/小时");
+            return String.Format(CultureInfo.CurrentCulture, "平台价 ¥{0:0.###}{1}", price, perCard ? "/卡·小时" : "/小时");
         }
 
         private static string FormatGiB(long? bytes)

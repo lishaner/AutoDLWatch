@@ -266,8 +266,7 @@ namespace AutoDLWatch
             ownedInstances.Dock = DockStyle.Fill;
             ownedInstances.Visible = false;
             ownedInstances.Columns.Add("实例名称", Pixels(124));
-            ownedInstances.Columns.Add("会员参考价", Pixels(92));
-            ownedInstances.Columns.Add("原价", Pixels(82));
+            ownedInstances.Columns.Add("小时价", Pixels(106));
             ownedInstances.Columns.Add("GPU / 卡数", Pixels(100));
             ownedInstances.Columns.Add("地区 / 主机", Pixels(86));
             ownedInstances.Columns.Add("状态", Pixels(58));
@@ -476,8 +475,6 @@ namespace AutoDLWatch
                 foreach (ExistingInstance item in list)
                 {
                     var row = new ListViewItem(item.Name) { ToolTipText = item.ToString() };
-                    decimal? member = item.HourlyRate.HasValue ? (decimal?)HourlyQuote.EstimateMemberRate(item.HourlyRate.Value) : null;
-                    row.SubItems.Add(OwnedHourlyRate(member));
                     row.SubItems.Add(OwnedHourlyRate(item.HourlyRate));
                     row.SubItems.Add(item.Gpu.Length == 0 ? "—" : item.Gpu + " × " + item.Cards);
                     row.SubItems.Add(item.Location.Length == 0 ? "—" : item.Location);
@@ -670,7 +667,7 @@ namespace AutoDLWatch
                     string cards = existingStock.IdleCards.HasValue ? "空闲 " + existingStock.IdleCards.Value + " 张" : "余量未知";
                     text = current.Name + " · " + cards + " · " + existingStock.Detail;
                     if (existingStock.Host != null && existingStock.Host.InstanceHourlyTotal.HasValue)
-                        text += " · " + StockTree.FormatHourlyPrices(existingStock.Host.InstanceHourlyTotal.Value, perCard: false);
+                        text += " · " + StockTree.FormatHourlyPrice(existingStock.Host.InstanceHourlyTotal.Value, perCard: false);
                     if (existingReady)
                         availableExisting = current.Name + " · " + cards;
                 }
@@ -712,7 +709,7 @@ namespace AutoDLWatch
             return RunBillingAsync(async (authorization, useSubAccount, cancellation) =>
             {
                 SetBillingStatus("正在读取当前报价和公共镜像…");
-                HourlyQuote quote = await api.GetRentalHourlyQuoteAsync(useSubAccount, authorization, host, cards, cancellation);
+                decimal quote = await api.GetRentalHourlyQuoteAsync(useSubAccount, authorization, host, cards, cancellation);
                 RentalImage[] images = await api.GetRentalImagesAsync(useSubAccount, authorization, host, cancellation);
                 if (images.Length == 0)
                     throw new AutoDlException("这台主机暂无可选公共镜像。可在官网查看其他镜像。");
@@ -725,7 +722,7 @@ namespace AutoDLWatch
                 }
 
                 SetBillingStatus("正在向 AutoDL 提交租用请求…");
-                string id = await api.SubmitNewRentalAsync(useSubAccount, authorization, host, cards, image, quote.Current, cancellation);
+                string id = await api.SubmitNewRentalAsync(useSubAccount, authorization, host, cards, image, quote, cancellation);
                 cancellation.ThrowIfCancellationRequested();
                 SetBillingStatus("已提交租用请求。实例 " + id + "，可在 AutoDL 实例页查看开机进度。");
             });

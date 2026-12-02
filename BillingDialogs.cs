@@ -8,7 +8,7 @@ namespace AutoDLWatch
     internal static class BillingDialogs
     {
         internal static RentalImage ConfirmNewRental(Form owner, HostStock host, int cards,
-            HourlyQuote quote, RentalImage[] images)
+            decimal hourlyQuote, RentalImage[] images)
         {
             if (host == null || images == null || images.Length == 0)
                 return null;
@@ -27,7 +27,7 @@ namespace AutoDLWatch
                 layout.AddDetail(details, "主机", Display(host.Name, "未知主机"));
                 layout.AddDetail(details, "型号与卡数", String.Format(CultureInfo.CurrentCulture,
                     "{0} × {1} 张", Display(host.Gpu, "未知型号"), cards));
-                AddPrices(layout, details, quote, fixedRate: false);
+                layout.AddDetail(details, "本次报价", FormatRate(hourlyQuote), emphasize: true);
                 layout.AddControl(details);
 
                 layout.AddHeading("公共镜像");
@@ -74,7 +74,7 @@ namespace AutoDLWatch
                     layout.AddDetail(details, "GPU 与卡数", String.Format(CultureInfo.CurrentCulture,
                         "{0} × {1} 张", Display(quote.Gpu, "未知型号"), quote.RequiredCards));
                 }
-                AddPrices(layout, details, new HourlyQuote(quote.HourlyTotal, quote.HourlyTotal), fixedRate: quote.WithoutGpu);
+                layout.AddDetail(details, quote.WithoutGpu ? "无卡费率" : "本次报价", FormatRate(quote.HourlyTotal), emphasize: true);
                 layout.AddControl(details);
 
                 layout.AddNote(quote.WithoutGpu ? "无卡模式按 AutoDL 的统一费率计费。" : "请核对实例和小时价，费用以 AutoDL 账单为准。");
@@ -84,19 +84,6 @@ namespace AutoDLWatch
                 };
                 return layout.Show(owner) == DialogResult.OK;
             }
-        }
-
-        private static void AddPrices(DialogLayout layout, TableLayoutPanel details, HourlyQuote quote, bool fixedRate)
-        {
-            decimal member = fixedRate ? quote.Original : HourlyQuote.EstimateMemberRate(quote.Original);
-            bool memberIsCurrent = member == quote.Current;
-            bool originalIsCurrent = quote.Original == quote.Current;
-            const string confirmed = "（本次报价）";
-            layout.AddDetail(details, memberIsCurrent ? "会员价" : "会员参考价",
-                FormatRate(member) + (memberIsCurrent ? confirmed : "（9.5折）"), emphasize: true);
-            layout.AddDetail(details, "原价", FormatRate(quote.Original) + (originalIsCurrent && !memberIsCurrent ? confirmed : ""));
-            if (!memberIsCurrent && !originalIsCurrent)
-                layout.AddDetail(details, "本次报价", FormatRate(quote.Current));
         }
 
         private static string FormatRate(decimal amount)
@@ -117,7 +104,7 @@ namespace AutoDLWatch
             private readonly FlowLayoutPanel footer;
             private readonly ToolTip imageToolTip;
             private readonly Font boldFont;
-            private readonly Font memberFont;
+            private readonly Font priceFont;
             private readonly int dpi;
             private readonly int contentWidth;
             private readonly int maximumHeight;
@@ -147,7 +134,7 @@ namespace AutoDLWatch
                     ClientSize = new Size(width, Math.Min(Scale(380), maximumHeight))
                 };
                 boldFont = new Font(form.Font, FontStyle.Bold);
-                memberFont = new Font(form.Font.FontFamily, form.Font.Size + 1F, FontStyle.Bold, form.Font.Unit);
+                priceFont = new Font(form.Font.FontFamily, form.Font.Size + 1F, FontStyle.Bold, form.Font.Unit);
 
                 TableLayoutPanel root = new TableLayoutPanel
                 {
@@ -271,8 +258,8 @@ namespace AutoDLWatch
                 };
                 if (emphasize)
                 {
-                    key.Font = memberFont;
-                    detail.Font = memberFont;
+                    key.Font = priceFont;
+                    detail.Font = priceFont;
                 }
                 table.Controls.Add(key, 0, row);
                 table.Controls.Add(detail, 1, row);
@@ -366,7 +353,7 @@ namespace AutoDLWatch
                 imageToolTip.Dispose();
                 form.Dispose();
                 boldFont.Dispose();
-                memberFont.Dispose();
+                priceFont.Dispose();
             }
 
             private Button CreateButton(string text, int width, int height)

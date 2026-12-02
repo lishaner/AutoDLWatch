@@ -24,23 +24,6 @@ namespace AutoDLWatch
         }
     }
 
-    internal sealed class HourlyQuote
-    {
-        internal HourlyQuote(decimal original, decimal current)
-        {
-            Original = original;
-            Current = current;
-        }
-
-        internal decimal Original { get; private set; }
-        internal decimal Current { get; private set; }
-
-        internal static decimal EstimateMemberRate(decimal original)
-        {
-            return Math.Round(original * 0.95m, 3, MidpointRounding.AwayFromZero);
-        }
-    }
-
     internal sealed class StartupQuote
     {
         internal StartupQuote(string instanceId, string instanceName, string gpu, int requiredCards, decimal hourlyTotal,
@@ -89,7 +72,7 @@ namespace AutoDLWatch
             return images.GroupBy(image => image.Id, StringComparer.Ordinal).Select(group => group.First()).ToArray();
         }
 
-        internal async Task<HourlyQuote> GetRentalHourlyQuoteAsync(bool subAccount, string token, HostStock host, int cards,
+        internal async Task<decimal> GetRentalHourlyQuoteAsync(bool subAccount, string token, HostStock host, int cards,
             CancellationToken cancellation)
         {
             string machineId = RentalMachineId(host);
@@ -119,6 +102,7 @@ namespace AutoDLWatch
             if (!listed.HasValue)
                 throw new AutoDlException("AutoDL 未返回可确认的租用小时价，请在官网核对。");
 
+            // The order preview provides the account's discount as a separate amount.
             object discounts;
             var entries = quote.TryGetValue("discount_list", out discounts) ? discounts as IList : null;
             if (entries != null)
@@ -131,10 +115,10 @@ namespace AutoDLWatch
                     decimal? origin = YuanPrice(row, "origin_price");
                     decimal? reduction = YuanPrice(row, "total_reduction");
                     if (origin == listed && reduction.HasValue && reduction.Value < listed.Value)
-                        return new HourlyQuote(listed.Value, listed.Value - reduction.Value);
+                        return listed.Value - reduction.Value;
                 }
             }
-            return new HourlyQuote(listed.Value, listed.Value);
+            return listed.Value;
         }
 
         internal async Task<string> SubmitNewRentalAsync(bool subAccount, string token, HostStock host, int cards,
@@ -142,8 +126,8 @@ namespace AutoDLWatch
         {
             if (image == null || String.IsNullOrWhiteSpace(image.Id))
                 throw new AutoDlException("请先选择一个公共镜像。");
-            HourlyQuote current = await GetRentalHourlyQuoteAsync(subAccount, token, host, cards, cancellation).ConfigureAwait(false);
-            RequireConfirmedQuote(current.Current, confirmedHourlyTotal);
+            decimal current = await GetRentalHourlyQuoteAsync(subAccount, token, host, cards, cancellation).ConfigureAwait(false);
+            RequireConfirmedQuote(current, confirmedHourlyTotal);
             string machineId = RentalMachineId(host);
 
             object data = await SubmitBillingAsync(AccountPath(subAccount, "/order/instance/create/payg"), token, new
