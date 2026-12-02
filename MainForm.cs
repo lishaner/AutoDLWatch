@@ -199,7 +199,8 @@ namespace AutoDLWatch
                 Anchor = AnchorStyles.Left,
                 Margin = Padding.Empty
             }, 0, 0);
-            var links = Row(PageLink("租用页", AutoDlClient.MarketPage), PageLink("实例页", AutoDlClient.InstancePage));
+            var links = Row(PageLink("租用页", AutoDlClient.MarketPage), PageLink("实例页", AutoDlClient.InstancePage),
+                NavigationLink("联系作者", ShowAuthorContact));
             links.WrapContents = false;
             header.Controls.Add(links, 1, 0);
             root.Controls.Add(header, 0, 0);
@@ -231,6 +232,7 @@ namespace AutoDLWatch
             marketOptions.Controls.Add(market, 0, 0);
             modelHint.Margin = Spacing(0, 3, 0, 0);
             modelHint.MinimumSize = new Size(0, Pixels(20));
+            marketOptions.RowStyles[1] = new RowStyle(SizeType.Absolute, modelHint.MinimumSize.Height + modelHint.Margin.Vertical);
             modelHint.Visible = false;
             marketOptions.Controls.Add(modelHint, 0, 1);
             root.Controls.Add(Section("租用新实例 · 按量计费", marketOptions, marketEnabled), 0, 2);
@@ -1039,9 +1041,59 @@ namespace AutoDLWatch
 
         private LinkLabel PageLink(string label, string url)
         {
+            return NavigationLink(label, () => OpenPage(url));
+        }
+
+        private LinkLabel NavigationLink(string label, Action action)
+        {
             var link = new LinkLabel { Text = label, AutoSize = true, LinkColor = Accent, Margin = Spacing(12, 7, 1, 0) };
-            link.LinkClicked += (sender, args) => OpenPage(url);
+            link.LinkClicked += (sender, args) => action();
             return link;
+        }
+
+        private void ShowAuthorContact()
+        {
+            const string repository = "https://github.com/lishaner/AutoDLWatch";
+            const string prefix = "开源地址：";
+
+            using (var dialog = new Form
+            {
+                Text = "联系作者",
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                ShowInTaskbar = false,
+                ShowIcon = false,
+                MinimizeBox = false,
+                MaximizeBox = false,
+                AutoScaleMode = AutoScaleMode.None,
+                Font = Font,
+                ClientSize = new Size(Pixels(380), Pixels(106))
+            })
+            {
+                var content = Grid(2, Stretch());
+                content.Dock = DockStyle.Top;
+                content.Padding = Spacing(16, 12, 16, 12);
+                var gitHub = PageLink(prefix + repository, repository);
+                gitHub.Links.Clear();
+                gitHub.Links.Add(prefix.Length, repository.Length);
+                gitHub.Margin = Spacing(0, 2, 0, 8);
+                content.Controls.Add(gitHub, 0, 0);
+
+                var close = new Button
+                {
+                    Text = "关闭",
+                    DialogResult = DialogResult.Cancel,
+                    AutoSize = true,
+                    MinimumSize = new Size(Pixels(68), Pixels(30)),
+                    Anchor = AnchorStyles.Right,
+                    Margin = Spacing(0, 10, 0, 0)
+                };
+                content.Controls.Add(close, 0, 1);
+                dialog.Controls.Add(content);
+                dialog.AcceptButton = close;
+                dialog.CancelButton = close;
+                dialog.ShowDialog(this);
+            }
         }
 
         private Button ActionButton(string text, Action action, int width)
