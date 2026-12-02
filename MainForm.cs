@@ -1,0 +1,947 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Security;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace AutoDLWatch
+{
+    internal sealed class MainForm : Form
+    {
+        private static readonly Color Ink = Color.FromArgb(22, 37, 50);
+        private static readonly Color Muted = Color.FromArgb(76, 94, 109);
+        private static readonly Color Accent = Color.FromArgb(12, 102, 104);
+        private static readonly Color Warning = Color.FromArgb(139, 69, 22);
+
+        private readonly AutoDlClient api;
+        private readonly SettingsStore store;
+        private readonly int layoutDpi;
+        private readonly TextBox token = new TextBox { UseSystemPasswordChar = true, MaxLength = 4096, AccessibleName = "AutoDL 网页令牌" };
+        private readonly CheckBox remember = Check("记住令牌");
+        private readonly CheckBox subAccount = Check("子账号");
+        private readonly CheckBox marketEnabled = Check("监控市场");
+        private readonly CheckBox existingEnabled = Check("监控已有实例");
+        private readonly MultiSelectButton gpu;
+        private readonly MultiSelectButton region;
+        private readonly StockTree stockTree;
+        private readonly ComboBox existing = SelectBox("已有实例");
+        private readonly NumericUpDown marketCards = NumberBox(1, 64, "租用卡数");
+        private readonly NumericUpDown existingCards = NumberBox(1, 64, "提醒卡数");
+        private readonly NumericUpDown seconds = NumberBox(PollBackoff.MinimumSeconds, PollBackoff.MaximumSeconds, "轮询间隔秒数");
+        private readonly Label status = MessageLabel();
+        private readonly Label marketResult = MessageLabel();
+        private readonly Label existingResult = MessageLabel();
+        private readonly Label lastMatch = MessageLabel();
+        private readonly Label modelHint = MessageLabel();
+        private readonly System.Windows.Forms.Timer regionDebounce = new System.Windows.Forms.Timer { Interval = 300 };
+        private readonly TaskbarAlert taskbarAlert;
+        private readonly Button start;
+        private readonly Button pause;
+        private readonly Button refreshCatalog;
+        private readonly Button refreshInstances;
+        private readonly AppSettings settings;
+
+        private RegionGroup[] regions = new RegionGroup[0];
+        private string[] modelCatalog = new string[0];
+        private CancellationTokenSource operation;
+        private CancellationTokenSource regionLookup;
+        private bool needsRegionModels;
+        private bool polling;
+        private bool bindingInstances;
+        private bool exiting;
+        private bool wasMinimized;
+        private bool latestRoundHasStock;
+
+        internal MainForm(AutoDlClient api, SettingsStore store)
+        {
+            this.api = api;
+            this.store = store;
+            string savedToken;
+            string settingsWarning;
+            settings = store.Load(out savedToken, out settingsWarning);
+
+            Text = "AutoDL 库存提醒";
+            Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleMode = AutoScaleMode.None;
+            Font = new Font("Microsoft YaHei UI", 9F);
+            BackColor = Color.FromArgb(242, 245, 247);
+            ForeColor = Ink;
+            using (Graphics graphics = CreateGraphics())
+                layoutDpi = (int)Math.Round(graphics.DpiX);
+            gpu = new MultiSelectButton("勾选 GPU 型号", "个型号", null, layoutDpi) { Name = "gpuChoices", AccessibleName = "GPU 型号" };
+            region = new MultiSelectButton("勾选地区", "个地区", "全部地区", layoutDpi) { Name = "regionChoices", AccessibleName = "租用地区" };
+            stockTree = new StockTree(layoutDpi) { Name = "matchingHosts", AccessibleName = "符合条件的主机，点主机展开配置" };
+            lastMatch.Name = "lastStock";
+            modelHint.Name = "modelHint";
+
+            token.Text = savedToken;
+            remember.Checked = savedToken.Length > 0;
+            subAccount.Checked = settings.SubAccount;
+            marketEnabled.Checked = settings.WatchMarket;
+            existingEnabled.Checked = settings.WatchInstance;
+            SetNumber(marketCards, settings.MarketCards);
+            SetNumber(existingCards, settings.InstanceCards);
+            SetNumber(seconds, settings.Interval);
+            SetRow(marketResult, marketEnabled.Checked ? "待查询" : "未启用");
+            SetRow(existingResult, existingEnabled.Checked ? "待查询" : "未启用");
+
+            start = ActionButton("开始监控", async () => await StartAsync(), 100);
+            start.Name = "startMonitoring";
+            start.BackColor = Accent;
+            start.ForeColor = Color.White;
+            start.FlatStyle = FlatStyle.Flat;
+            start.FlatAppearance.BorderSize = 0;
+            pause = ActionButton("暂停", PauseMonitoring, 70);
+            pause.Name = "pauseMonitoring";
+            refreshCatalog = ActionButton("刷新型号和地区", async () => await RefreshCatalogAsync(), 116);
+            refreshInstances = ActionButton("读取实例", async () => await RefreshInstancesAsync(), 84);
+            AcceptButton = start;
+
+            taskbarAlert = new TaskbarAlert(this);
+            BuildLayout();
+            regionDebounce.Tick += async (sender, args) => await RefreshRegionGpuChoicesAsync();
+            region.SelectionChanged += (sender, args) => RequestRegionModelRefresh();
+            marketEnabled.CheckedChanged += async (sender, args) =>
+            {
+                SetRow(marketResult, marketEnabled.Checked ? "待查询" : "未启用");
+                UpdateControls();
+                if (marketEnabled.Checked && regions.Length == 0)
+                    await RefreshCatalogAsync();
+                else
+                    RequestRegionModelRefresh();
+            };
+            existingEnabled.CheckedChanged += (sender, args) =>
+            {
+                SetRow(existingResult, existingEnabled.Checked ? "待查询" : "未启用");
+                UpdateControls();
+            };
+            existing.SelectedIndexChanged += (sender, args) =>
+            {
+                var selected = existing.SelectedItem as ExistingInstance;
+                if (!bindingInstances && selected != null)
+                    SetNumber(existingCards, selected.Cards);
+            };
+            token.TextChanged += (sender, args) => AccountChanged();
+            subAccount.CheckedChanged += (sender, args) => AccountChanged();
+            remember.CheckedChanged += (sender, args) =>
+            {
+                if (!remember.Checked)
+                    SaveSettings(null);
+            };
+            Shown += async (sender, args) =>
+            {
+                if (marketEnabled.Checked && settingsWarning == null)
+                    await RefreshCatalogAsync();
+            };
+            SetStatus(settingsWarning ?? "待启动。最小化后继续监控。", settingsWarning != null);
+            UpdateControls();
+        }
+
+        private void BuildLayout()
+        {
+            SuspendLayout();
+            var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+            var root = Grid(5, Stretch());
+            root.Dock = DockStyle.Top;
+            root.Padding = Spacing(18, 12, 18, 4);
+            viewport.Controls.Add(root);
+            Controls.Add(viewport);
+            var footer = Grid(3, Stretch());
+            footer.Dock = DockStyle.Bottom;
+            footer.Padding = Spacing(18, 3, 18, 8);
+            Controls.Add(footer);
+
+            var header = Grid(1, Stretch(), Fit());
+            header.Margin = Spacing(0, 0, 0, 9);
+            header.Controls.Add(new Label
+            {
+                Text = Text,
+                AutoSize = true,
+                Font = new Font(Font.FontFamily, 18F, FontStyle.Bold),
+                Anchor = AnchorStyles.Left,
+                Margin = Padding.Empty
+            }, 0, 0);
+            var links = Row(PageLink("租用页", AutoDlClient.MarketPage), PageLink("实例页", AutoDlClient.InstancePage));
+            links.WrapContents = false;
+            header.Controls.Add(links, 1, 0);
+            root.Controls.Add(header, 0, 0);
+
+            var credentials = Grid(1, Stretch(), Fit());
+            StretchField(token, 8);
+            credentials.Controls.Add(token, 0, 0);
+            credentials.Controls.Add(ActionButton("获取方式", ShowTokenHelp, 80), 1, 0);
+            var tokenOptions = Row(remember, subAccount);
+            tokenOptions.WrapContents = false;
+            root.Controls.Add(Section("AutoDL 网页令牌", credentials, tokenOptions), 0, 1);
+
+            StretchField(gpu, 10);
+            StretchField(region, 10);
+            SizePicker(existing, 350);
+            foreach (NumericUpDown number in new[] { marketCards, existingCards, seconds })
+            {
+                number.Width = Pixels(60);
+                number.Margin = Spacing(0, 0, 9, 0);
+                number.Anchor = AnchorStyles.Left;
+            }
+            refreshCatalog.Margin = Padding.Empty;
+            refreshInstances.Margin = Padding.Empty;
+
+            var market = Grid(1, Fit(), Stretch(53), Fit(), Stretch(47), Fit(), Fit(), Fit());
+            market.Controls.AddRange(new Control[] { Caption("地区"), region, Caption("型号"), gpu,
+                Caption("卡数"), marketCards, refreshCatalog });
+            var marketOptions = Grid(2, Stretch());
+            marketOptions.Controls.Add(market, 0, 0);
+            modelHint.Margin = Spacing(0, 3, 0, 0);
+            modelHint.MinimumSize = new Size(0, Pixels(20));
+            modelHint.Visible = false;
+            marketOptions.Controls.Add(modelHint, 0, 1);
+            root.Controls.Add(Section("租用新实例 · 按量计费", marketOptions, marketEnabled), 0, 2);
+
+            var instances = Grid(1, Stretch(), Fit(), Fit(), Fit());
+            instances.Controls.AddRange(new Control[] { existing, Caption("提醒卡数"), existingCards, refreshInstances });
+            root.Controls.Add(Section("已有容器实例", instances, existingEnabled), 0, 3);
+
+            foreach (Label label in new[] { status, marketResult, existingResult, lastMatch })
+                label.MinimumSize = new Size(0, Pixels(23));
+            var results = Grid(2, Fit(), Stretch());
+            results.Name = "resultsGrid";
+            results.Controls.AddRange(new Control[] { Caption("新租用"), marketResult, Caption("已有实例"), existingResult });
+            var inventory = Grid(2, Stretch());
+            inventory.Controls.Add(results, 0, 0);
+            stockTree.Dock = DockStyle.Top;
+            stockTree.Height = Pixels(105);
+            stockTree.Margin = Spacing(0, 5, 0, 0);
+            stockTree.Visible = false;
+            inventory.Controls.Add(stockTree, 0, 1);
+            root.Controls.Add(Section("最近查询", inventory), 0, 4);
+
+            seconds.Margin = Spacing(0, 4, 8, 0);
+            var actions = Row(Caption("轮询间隔", 7), seconds, Caption("秒", 7), start, pause,
+                ActionButton("测试闪烁", TestTaskbarAlert, 90));
+            actions.Margin = Spacing(0, 1, 0, 4);
+            footer.Controls.Add(actions, 0, 0);
+            footer.Controls.Add(status, 0, 1);
+            footer.Controls.Add(lastMatch, 0, 2);
+
+            Size working = Screen.FromControl(this).WorkingArea.Size;
+            int width = Math.Min(Pixels(778), Math.Max(Pixels(280), working.Width - Pixels(28)));
+            int heightLimit = Math.Max(Pixels(200), working.Height - Pixels(45));
+            ClientSize = new Size(width, heightLimit);
+            ResumeLayout(true);
+            ClientSize = new Size(width, Math.Min(heightLimit, root.Height + footer.Height + Pixels(108)));
+            MinimumSize = SizeFromClientSize(new Size(Math.Min(width, Pixels(620)), Math.Min(ClientSize.Height, Pixels(310))));
+        }
+
+        private Task RefreshCatalogAsync()
+        {
+            return RunOperationAsync(async cancellation =>
+            {
+                SetStatus("正在加载型号和地区…");
+                await LoadCatalogAsync(cancellation);
+                SetStatus("目录已更新。选择监控目标后点击开始。");
+            });
+        }
+
+        private async Task LoadCatalogAsync(CancellationToken cancellation)
+        {
+            string[] selectedGpus = regions.Length > 0 ? gpu.Selected :
+                settings.Gpus ?? (String.IsNullOrWhiteSpace(settings.Gpu) ? new string[0] : new[] { settings.Gpu });
+            string[] selectedAreas = regions.Length > 0 ? region.Selected : settings.Regions;
+            string[] models = await api.GetGpuModelsAsync(cancellation);
+            RegionGroup[] availableRegions = await api.GetRegionsAsync(cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            if (models.Length == 0 || availableRegions.Length == 0)
+                throw new AutoDlException("AutoDL 当前未返回可用的型号或地区。");
+
+            regions = availableRegions;
+            modelCatalog = models;
+            string[] names = regions.Select(item => item.Name).ToArray();
+            if (selectedAreas == null)
+                selectedAreas = String.IsNullOrWhiteSpace(settings.Region) || settings.Region == "全部地区"
+                    ? names : new[] { settings.Region };
+            region.SetChoices(names, selectedAreas);
+            gpu.SetChoices(models, selectedGpus);
+            RequestRegionModelRefresh();
+        }
+
+        private void AccountChanged()
+        {
+            existing.Items.Clear();
+            RequestRegionModelRefresh();
+        }
+
+        private RegionGroup[] SelectedRegions()
+        {
+            var selected = new HashSet<string>(region.Selected, StringComparer.OrdinalIgnoreCase);
+            return regions.Where(group => selected.Contains(group.Name)).ToArray();
+        }
+
+        private void RequestRegionModelRefresh()
+        {
+            StopRegionModelRefresh();
+            needsRegionModels = marketEnabled.Checked && regions.Length > 0;
+            if (!needsRegionModels)
+                SetModelHint("");
+            else if (!exiting && operation == null)
+            {
+                SetModelHint("正在按地区更新 GPU 型号…");
+                regionDebounce.Start();
+            }
+            if (!exiting)
+                UpdateControls();
+        }
+
+        private void StopRegionModelRefresh()
+        {
+            regionDebounce.Stop();
+            var pending = regionLookup;
+            regionLookup = null;
+            if (pending != null)
+                pending.Cancel();
+        }
+
+        private async Task RefreshRegionGpuChoicesAsync()
+        {
+            regionDebounce.Stop();
+            if (exiting || operation != null || !needsRegionModels)
+                return;
+
+            needsRegionModels = false;
+            RegionGroup[] selectedRegions = SelectedRegions();
+            if (selectedRegions.Length == 0)
+            {
+                gpu.SetChoices(new string[0], gpu.Selected);
+                SetModelHint("请选择至少一个地区。");
+                UpdateControls();
+                return;
+            }
+
+            string authorization;
+            try
+            {
+                authorization = AutoDlClient.ReadToken(token.Text);
+            }
+            catch (AutoDlException)
+            {
+                gpu.SetChoices(modelCatalog, gpu.Selected);
+                SetModelHint("粘贴网页令牌后，型号列表会随地区更新。");
+                UpdateControls();
+                return;
+            }
+
+            var source = new CancellationTokenSource();
+            regionLookup = source;
+            UpdateControls();
+            try
+            {
+                string[] available = await api.GetRegionGpuModelsAsync(subAccount.Checked, authorization, selectedRegions, source.Token);
+                source.Token.ThrowIfCancellationRequested();
+                var availableNames = new HashSet<string>(available, StringComparer.OrdinalIgnoreCase);
+                string[] options = modelCatalog.Where(availableNames.Contains).Concat(available)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                gpu.SetChoices(options, gpu.Selected);
+                SetModelHint(options.Length == 0 ? "所选地区暂无已上架的 GPU 型号。" : "");
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (AutoDlException error)
+            {
+                if (!source.IsCancellationRequested)
+                    SetModelHint("地区型号读取失败。 " + error.Message, true);
+            }
+            finally
+            {
+                if (regionLookup == source)
+                {
+                    regionLookup = null;
+                    if (!exiting)
+                        UpdateControls();
+                }
+                source.Dispose();
+            }
+        }
+
+        private void SetModelHint(string text, bool caution = false)
+        {
+            SetRow(modelHint, text, caution: caution);
+            modelHint.Visible = text.Length > 0;
+        }
+
+        private Task RefreshInstancesAsync()
+        {
+            return RunOperationAsync(async cancellation =>
+            {
+                string authorization = AutoDlClient.ReadToken(token.Text);
+                SetStatus("正在读取当前账号的普通容器实例…");
+                var list = await LoadInstancesAsync(authorization, cancellation);
+                if (list.Length == 0)
+                {
+                    SetStatus("当前账号没有可读取的普通容器实例。");
+                    return;
+                }
+                existingEnabled.Checked = true;
+                SetStatus("已读取 " + list.Length + " 个普通容器实例，请选择要监控的实例。");
+            });
+        }
+
+        private async Task<ExistingInstance[]> LoadInstancesAsync(string authorization, CancellationToken cancellation)
+        {
+            var previous = existing.SelectedItem as ExistingInstance;
+            string previousId = previous == null ? settings.InstanceId : previous.Id;
+            int previousCards = previous == null ? settings.InstanceCards : (int)existingCards.Value;
+            ExistingInstance[] list = await api.GetInstancesAsync(subAccount.Checked, authorization, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            bindingInstances = true;
+            try
+            {
+                existing.Items.Clear();
+                existing.Items.AddRange(list);
+                var selected = list.FirstOrDefault(item => item.Id == previousId);
+                if (selected == null && String.IsNullOrEmpty(previousId) && list.Length == 1)
+                    selected = list[0];
+                existing.SelectedItem = selected;
+                if (selected != null)
+                    SetNumber(existingCards, selected.Id == previousId ? previousCards : selected.Cards);
+            }
+            finally
+            {
+                bindingInstances = false;
+            }
+            return list;
+        }
+
+        private Task StartAsync()
+        {
+            return RunOperationAsync(async cancellation =>
+            {
+                if (!marketEnabled.Checked && !existingEnabled.Checked)
+                    throw new AutoDlException("请至少勾选一项监控。");
+
+                string authorization = AutoDlClient.ReadToken(token.Text);
+                string[] models = new string[0];
+                RegionGroup[] selectedRegions = new RegionGroup[0];
+                if (marketEnabled.Checked)
+                {
+                    if (regions.Length == 0)
+                        await LoadCatalogAsync(cancellation);
+                    selectedRegions = SelectedRegions();
+                    if (selectedRegions.Length == 0)
+                        throw new AutoDlException("请至少勾选一个租用地区。");
+                    models = gpu.Selected;
+                    if (models.Length == 0)
+                        throw new AutoDlException("请至少勾选一个要租用的 GPU 型号。");
+                }
+
+                ExistingInstance current = null;
+                if (existingEnabled.Checked)
+                {
+                    current = existing.SelectedItem as ExistingInstance;
+                    if (current == null && !String.IsNullOrEmpty(settings.InstanceId) && existing.Items.Count == 0)
+                    {
+                        await LoadInstancesAsync(authorization, cancellation);
+                        current = existing.SelectedItem as ExistingInstance;
+                    }
+                    if (current == null)
+                        throw new AutoDlException("请点击「读取实例」并选择一个已有实例。");
+                }
+
+                cancellation.ThrowIfCancellationRequested();
+                bool settingsSaved = SaveSettings(authorization);
+                await PollAsync(authorization, models, selectedRegions, current, (int)seconds.Value,
+                    (int)marketCards.Value, (int)existingCards.Value, subAccount.Checked, settingsSaved, cancellation);
+            }, monitor: true);
+        }
+
+        private async Task PollAsync(string authorization, string[] models, RegionGroup[] selectedRegions, ExistingInstance current,
+            int interval, int marketMinimum, int existingMinimum, bool useSubAccount, bool settingsSaved, CancellationToken cancellation)
+        {
+            bool watchMarket = models.Length > 0;
+            int failures = 0;
+            while (true)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                SetStatus("正在查询 AutoDL…");
+                HostStock[] marketStock = new HostStock[0];
+                Availability existingStock = null;
+                AutoDlException marketError = null;
+                AutoDlException existingError = null;
+                if (watchMarket)
+                {
+                    try
+                    {
+                        marketStock = await api.CheckMarketAsync(useSubAccount, authorization, models, selectedRegions, marketMinimum, cancellation);
+                    }
+                    catch (AutoDlException error)
+                    {
+                        marketError = error;
+                    }
+                }
+
+                bool haltRound = marketError != null && (marketError.AuthorizationFailed || marketError.Limited || marketError.RetryAfterSeconds.HasValue);
+                if (current != null && !haltRound)
+                {
+                    try
+                    {
+                        existingStock = await api.CheckInstanceAsync(useSubAccount, authorization, current, cancellation);
+                    }
+                    catch (AutoDlException error)
+                    {
+                        existingError = error;
+                    }
+                }
+
+                cancellation.ThrowIfCancellationRequested();
+                ShowRound(watchMarket, marketStock, marketError, current, existingMinimum, existingStock, existingError);
+
+                if ((marketError != null && marketError.AuthorizationFailed) || (existingError != null && existingError.AuthorizationFailed))
+                {
+                    SetStatus("监控已暂停，请重新登录 AutoDL 并更新网页令牌。", true);
+                    return;
+                }
+
+                bool incomplete = marketError != null || existingError != null;
+                failures = incomplete ? Math.Min(failures + 1, 8) : 0;
+                int retryAfter = Math.Max(marketError == null ? 0 : marketError.RetryAfterSeconds.GetValueOrDefault(),
+                    existingError == null ? 0 : existingError.RetryAfterSeconds.GetValueOrDefault());
+                int wait = PollBackoff.NextSeconds(interval, failures, retryAfter);
+                string description = (incomplete ? "查询未完成，" : "查询完成，") + wait + " 秒后刷新。";
+                SetStatus(description + (settingsSaved ? "" : " 本机设置保存失败。"), incomplete || !settingsSaved);
+                await Task.Delay(TimeSpan.FromSeconds(wait), cancellation);
+            }
+        }
+
+        private void ShowRound(bool watchMarket, HostStock[] marketStock, AutoDlException marketError, ExistingInstance current,
+            int existingMinimum, Availability existingStock, AutoDlException existingError)
+        {
+            string checkedAt = DateTime.Now.ToString("HH:mm:ss") + "  ";
+            bool marketReady = marketStock.Length > 0;
+            bool existingReady = existingStock != null && existingStock.IdleCards >= existingMinimum;
+            string availableMarket = "";
+            string availableExisting = "";
+            if (watchMarket)
+            {
+                string text = marketError != null ? marketError.Message : "暂无符合条件的主机";
+                if (marketReady)
+                    text = availableMarket = DescribeMarket(marketStock);
+                SetRow(marketResult, checkedAt + text, marketReady, marketError != null);
+            }
+            if (current != null)
+            {
+                string text = existingError != null ? existingError.Message : "本轮未查询";
+                if (existingStock != null)
+                {
+                    string cards = existingStock.IdleCards.HasValue ? "空闲 " + existingStock.IdleCards.Value + " 张" : "余量未知";
+                    text = current.Name + " · " + cards + " · " + existingStock.Detail;
+                    if (existingReady)
+                        availableExisting = current.Name + " · " + cards;
+                }
+                SetRow(existingResult, checkedAt + text, existingReady, existingStock == null || !existingStock.IdleCards.HasValue);
+            }
+
+            HostStock existingHost = existingReady ? existingStock.Host : null;
+            stockTree.ShowStock(marketStock, existingHost, current == null ? "" : current.Name);
+            stockTree.Visible = marketReady || existingHost != null;
+            latestRoundHasStock = marketReady || existingReady;
+            if (latestRoundHasStock)
+            {
+                string found = String.Join("  ·  ", new[] { availableMarket, availableExisting }.Where(text => text.Length > 0));
+                SetRow(lastMatch, "上次有货  " + checkedAt + found, ready: true);
+                taskbarAlert.Begin("AutoDL 有空闲 GPU");
+            }
+            else
+                taskbarAlert.Clear();
+        }
+
+        private static string DescribeMarket(HostStock[] hosts)
+        {
+            if (hosts.Length == 1)
+            {
+                HostStock host = hosts[0];
+                return host.Region + " · " + host.Gpu + " · " + host.Name + " · 空闲 " + host.IdleCards + " 张";
+            }
+            return "可租 " + hosts.Length + " 台 · " + hosts.Select(host => host.Gpu).Distinct().Count() + " 个型号 · "
+                + hosts.Select(host => host.Region).Distinct().Count() + " 个地区";
+        }
+
+        private async Task RunOperationAsync(Func<CancellationToken, Task> run, bool monitor = false)
+        {
+            if (operation != null || exiting)
+                return;
+
+            if (regionDebounce.Enabled || regionLookup != null)
+                needsRegionModels = true;
+            StopRegionModelRefresh();
+            if (monitor && needsRegionModels)
+                SetModelHint("");
+            var source = new CancellationTokenSource();
+            operation = source;
+            polling = monitor;
+            UpdateControls();
+            try
+            {
+                await run(source.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                if (!exiting)
+                    SetStatus("已暂停。");
+            }
+            catch (AutoDlException error)
+            {
+                if (!exiting)
+                    SetStatus(error.Message, true);
+            }
+            finally
+            {
+                source.Dispose();
+                operation = null;
+                polling = false;
+                if (!exiting)
+                {
+                    if (monitor)
+                    {
+                        latestRoundHasStock = false;
+                        taskbarAlert.Clear();
+                    }
+                    if (needsRegionModels)
+                        RequestRegionModelRefresh();
+                    else
+                        UpdateControls();
+                }
+            }
+        }
+
+        private void PauseMonitoring()
+        {
+            if (!polling || operation == null)
+                return;
+            SetStatus("正在暂停…");
+            latestRoundHasStock = false;
+            taskbarAlert.Clear();
+            operation.Cancel();
+            UpdateControls();
+        }
+
+        private void UpdateControls()
+        {
+            bool idle = operation == null;
+            token.Enabled = remember.Enabled = subAccount.Enabled = marketEnabled.Enabled = existingEnabled.Enabled = idle;
+            refreshCatalog.Enabled = refreshInstances.Enabled = seconds.Enabled = idle;
+            region.Enabled = idle && marketEnabled.Checked && regions.Length > 0;
+            gpu.Enabled = region.Enabled && region.Selected.Length > 0 && !needsRegionModels && regionLookup == null;
+            marketCards.Enabled = idle && marketEnabled.Checked;
+            existing.Enabled = existingCards.Enabled = idle && existingEnabled.Checked;
+            start.Enabled = idle;
+            start.BackColor = idle ? Accent : Color.FromArgb(219, 230, 232);
+            pause.Enabled = polling && operation != null && !operation.IsCancellationRequested;
+        }
+
+        private bool SaveSettings(string authorization)
+        {
+            settings.WatchMarket = marketEnabled.Checked;
+            settings.WatchInstance = existingEnabled.Checked;
+            settings.SubAccount = subAccount.Checked;
+            if (regions.Length > 0)
+            {
+                settings.Gpus = gpu.Selected;
+                settings.Gpu = settings.Gpus.FirstOrDefault();
+                string[] selectedAreas = region.Selected;
+                bool allAreas = selectedAreas.Length == regions.Length;
+                settings.Regions = allAreas ? null : selectedAreas;
+                settings.Region = allAreas ? "全部地区" : selectedAreas.FirstOrDefault();
+            }
+            var selectedInstance = existing.SelectedItem as ExistingInstance;
+            settings.InstanceId = selectedInstance == null ? settings.InstanceId : selectedInstance.Id;
+            settings.MarketCards = (int)marketCards.Value;
+            settings.InstanceCards = (int)existingCards.Value;
+            settings.Interval = (int)seconds.Value;
+            try
+            {
+                store.Save(settings, remember.Checked ? authorization : null);
+                return true;
+            }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is UnauthorizedAccessException || error is SecurityException || error is CryptographicException))
+                    throw;
+                SetStatus("无法写入本机设置。", true);
+                return false;
+            }
+        }
+
+        private void TestTaskbarAlert()
+        {
+            WindowState = FormWindowState.Minimized;
+            taskbarAlert.Begin("AutoDL 闪烁测试");
+        }
+
+        private void ShowWindow()
+        {
+            if (exiting)
+                return;
+            if (WindowState == FormWindowState.Minimized)
+                WindowState = FormWindowState.Normal;
+            Show();
+            Activate();
+            taskbarAlert.Clear();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            bool minimized = WindowState == FormWindowState.Minimized;
+            bool changed = minimized != wasMinimized;
+            wasMinimized = minimized;
+            if (!changed || taskbarAlert == null)
+                return;
+            if (!minimized)
+                taskbarAlert.Clear();
+            else if (polling && latestRoundHasStock)
+                taskbarAlert.Begin("AutoDL 有空闲 GPU");
+        }
+
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            if (WindowState != FormWindowState.Minimized && taskbarAlert != null)
+                taskbarAlert.Clear();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            base.OnFormClosing(e);
+            if (e.Cancel)
+                return;
+
+            exiting = true;
+            StopRegionModelRefresh();
+            if (operation != null)
+                operation.Cancel();
+            taskbarAlert.Clear();
+            string authorization = null;
+            if (remember.Checked && token.Text.Length > 0)
+            {
+                try { authorization = AutoDlClient.ReadToken(token.Text); }
+                catch (AutoDlException) { }
+            }
+            SaveSettings(authorization);
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == TaskbarAlert.ButtonCreatedMessage && TaskbarAlert.ButtonCreatedMessage != 0 && taskbarAlert != null)
+                taskbarAlert.AttachTaskbar();
+            else if (message.Msg == Program.RestoreMessage && Program.RestoreMessage != 0)
+                ShowWindow();
+            base.WndProc(ref message);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                StopRegionModelRefresh();
+                regionDebounce.Dispose();
+                if (taskbarAlert != null)
+                    taskbarAlert.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private void SetStatus(string message, bool caution = false)
+        {
+            SetRow(status, message, caution: caution);
+        }
+
+        private static void SetRow(Label target, string text, bool ready = false, bool caution = false)
+        {
+            target.Text = text;
+            target.ForeColor = caution ? Warning : ready ? Accent : Muted;
+        }
+
+        private void OpenPage(string url)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                ShowWindow();
+                SetStatus("无法打开默认浏览器。", true);
+            }
+        }
+
+        private void ShowTokenHelp()
+        {
+            MessageBox.Show(this,
+                "1. 点主窗口右上角「实例页」，在 Edge 或 Chrome 登录 AutoDL，停在「容器实例」页。\r\n\r\n"
+                + "2. 按 F12 选「网络」，按 Ctrl+R 刷新。筛选框输入 /api/v1/instance，点列表里名为 instance 的请求。"
+                + "如果没找到，可改筛 /api/v1/user/detail，点 detail。\r\n\r\n"
+                + "3. 打开「标头」，展开「请求标头」。找到 authorization，右键选「复制值」。"
+                + "也可以选中冒号右边的完整值，按 Ctrl+C。\r\n\r\n"
+                + "4. 切回本程序，在「AutoDL 网页令牌」框按 Ctrl+V。点「读取实例」验证。"
+                + "读到实例列表或显示账号没有普通容器实例，都表示令牌有效。\r\n\r\n"
+                + "令牌只在本机输入框粘贴。勾选「记住令牌」可加密保存，过期后重新复制即可。",
+                "获取 AutoDL 网页令牌", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private LinkLabel PageLink(string label, string url)
+        {
+            var link = new LinkLabel { Text = label, AutoSize = true, LinkColor = Accent, Margin = Spacing(12, 7, 1, 0) };
+            link.LinkClicked += (sender, args) => OpenPage(url);
+            return link;
+        }
+
+        private Button ActionButton(string text, Action action, int width)
+        {
+            var button = new Button
+            {
+                Text = text,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(Pixels(width), Pixels(32)),
+                Padding = Spacing(7, 2, 7, 2),
+                Anchor = AnchorStyles.Left,
+                Margin = Spacing(0, 0, 8, 0)
+            };
+            button.Click += (sender, args) => action();
+            return button;
+        }
+
+        private static CheckBox Check(string text)
+        {
+            return new CheckBox { Text = text, AutoSize = true, Anchor = AnchorStyles.Left };
+        }
+
+        private static ComboBox SelectBox(string accessibleName)
+        {
+            return new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = accessibleName };
+        }
+
+        private void SizePicker(ComboBox field, int dropDownWidth)
+        {
+            StretchField(field, 11);
+            field.DropDownWidth = Pixels(dropDownWidth);
+        }
+
+        private void StretchField(Control field, int gap)
+        {
+            field.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            field.Margin = Spacing(0, 0, gap, 0);
+        }
+
+        private static NumericUpDown NumberBox(int minimum, int maximum, string accessibleName)
+        {
+            return new NumericUpDown
+            {
+                Minimum = minimum,
+                Maximum = maximum,
+                AccessibleName = accessibleName
+            };
+        }
+
+        private static void SetNumber(NumericUpDown target, int value)
+        {
+            target.Value = Math.Max(target.Minimum, Math.Min(target.Maximum, value));
+        }
+
+        private Label Caption(string text, int top = 0)
+        {
+            return new Label { Text = text, AutoSize = true, Anchor = AnchorStyles.Left, Margin = Spacing(0, top, 7, 0) };
+        }
+
+        private static Label MessageLabel()
+        {
+            return new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true, Margin = Padding.Empty };
+        }
+
+        private FlowLayoutPanel Row(params Control[] children)
+        {
+            var row = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Margin = Padding.Empty
+            };
+            foreach (CheckBox check in children.OfType<CheckBox>())
+            {
+                check.MinimumSize = new Size(0, Pixels(24));
+                check.Margin = Spacing(0, 2, 12, 0);
+            }
+            row.Controls.AddRange(children);
+            return row;
+        }
+
+        private Control Section(string title, Control content, Control action = null)
+        {
+            var section = Grid(2, Stretch());
+            section.BackColor = Color.White;
+            section.Padding = Spacing(12, 6, 12, 7);
+            section.Margin = Spacing(0, 0, 0, 7);
+            var heading = Grid(1, Stretch(), Fit());
+            heading.Margin = Spacing(0, 0, 0, 4);
+            var label = Caption(title);
+            label.Font = new Font(Font, FontStyle.Bold);
+            heading.Controls.Add(label, 0, 0);
+            var toggle = action as CheckBox;
+            if (toggle != null)
+            {
+                toggle.MinimumSize = new Size(0, Pixels(24));
+                toggle.Margin = Padding.Empty;
+            }
+            if (action != null)
+                heading.Controls.Add(action, 1, 0);
+            section.Controls.Add(heading, 0, 0);
+            section.Controls.Add(content, 0, 1);
+            return section;
+        }
+
+        private static TableLayoutPanel Grid(int rows, params ColumnStyle[] columns)
+        {
+            var table = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Margin = Padding.Empty,
+                RowCount = rows,
+                ColumnCount = columns.Length
+            };
+            foreach (var column in columns)
+                table.ColumnStyles.Add(column);
+            for (int row = 0; row < rows; row++)
+                table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            return table;
+        }
+
+        private static ColumnStyle Fit()
+        {
+            return new ColumnStyle(SizeType.AutoSize);
+        }
+
+        private static ColumnStyle Stretch(float weight = 100)
+        {
+            return new ColumnStyle(SizeType.Percent, weight);
+        }
+
+        private int Pixels(int logical)
+        {
+            return (int)Math.Round(logical * layoutDpi / 96.0);
+        }
+
+        private Padding Spacing(int left, int top, int right, int bottom)
+        {
+            return new Padding(Pixels(left), Pixels(top), Pixels(right), Pixels(bottom));
+        }
+    }
+}

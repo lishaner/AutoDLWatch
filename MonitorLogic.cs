@@ -1,0 +1,60 @@
+using System;
+
+namespace AutoDLWatch
+{
+    internal sealed class HostStock
+    {
+        internal HostStock(string id, string name, string gpu, string region, int idleCards, int? totalCards,
+            string cpuModel, decimal? cpuPerGpu, long? memoryPerGpuBytes, long? gpuMemoryBytes)
+        {
+            Id = id ?? "";
+            Name = name ?? "";
+            Gpu = gpu ?? "";
+            Region = region ?? "";
+            IdleCards = idleCards;
+            TotalCards = totalCards;
+            CpuModel = cpuModel ?? "";
+            CpuPerGpu = cpuPerGpu;
+            MemoryPerGpuBytes = memoryPerGpuBytes;
+            GpuMemoryBytes = gpuMemoryBytes;
+        }
+
+        internal string Id { get; private set; }
+        internal string Name { get; private set; }
+        internal string Gpu { get; private set; }
+        internal string Region { get; private set; }
+        internal int IdleCards { get; private set; }
+        internal int? TotalCards { get; private set; }
+        internal string CpuModel { get; private set; }
+        internal decimal? CpuPerGpu { get; private set; }
+        internal long? MemoryPerGpuBytes { get; private set; }
+        internal long? GpuMemoryBytes { get; private set; }
+    }
+
+    internal sealed class Availability
+    {
+        internal Availability(int? idleCards, string detail, HostStock host = null)
+        {
+            IdleCards = idleCards;
+            Detail = detail;
+            Host = host;
+        }
+
+        internal int? IdleCards { get; private set; }
+        internal string Detail { get; private set; }
+        internal HostStock Host { get; private set; }
+    }
+
+    internal static class PollBackoff
+    {
+        internal const int DefaultSeconds = 8;
+        internal const int MinimumSeconds = 5;
+        internal const int MaximumSeconds = 300;
+
+        internal static int NextSeconds(int interval, int consecutiveFailures, int? retryAfterSeconds)
+        {
+            int local = (int)Math.Min(MaximumSeconds, interval * Math.Pow(2, Math.Min(consecutiveFailures, 8)));
+            return Math.Max(local, retryAfterSeconds.GetValueOrDefault());
+        }
+    }
+}

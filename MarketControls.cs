@@ -1,0 +1,555 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Globalization;
+using System.Linq;
+using System.Windows.Forms;
+
+namespace AutoDLWatch
+{
+    internal sealed class MultiSelectButton : Button
+    {
+        private readonly string emptyText;
+        private readonly string countUnit;
+        private readonly string allText;
+        private readonly int dpi;
+        private readonly List<string> choices = new List<string>();
+        private readonly HashSet<string> selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly ToolStripDropDown popup;
+        private readonly TableLayoutPanel popupLayout;
+        private readonly CheckedListBox choiceList;
+        private readonly Button selectAll;
+        private readonly Button clearSelection;
+        private bool binding;
+
+        internal MultiSelectButton(string emptyText, string countUnit, string allText, int dpi)
+        {
+            this.emptyText = emptyText ?? String.Empty;
+            this.countUnit = countUnit ?? String.Empty;
+            this.allText = allText;
+            this.dpi = dpi > 0 ? dpi : 96;
+
+            TextAlign = ContentAlignment.MiddleLeft;
+            AutoEllipsis = true;
+            AccessibleName = this.emptyText;
+            Height = Pixels(30);
+            Padding = new Padding(Pixels(7), 0, Pixels(7), 0);
+
+            popup = new ToolStripDropDown
+            {
+                AutoClose = true,
+                Padding = System.Windows.Forms.Padding.Empty,
+                Margin = System.Windows.Forms.Padding.Empty
+            };
+
+            popupLayout = new TableLayoutPanel
+            {
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = SystemColors.Window,
+                Font = Font,
+                Padding = new Padding(Pixels(5)),
+                Margin = System.Windows.Forms.Padding.Empty,
+                Size = new Size(Pixels(260), Pixels(240))
+            };
+            popupLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            popupLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            popupLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, Pixels(38)));
+
+            choiceList = new CheckedListBox
+            {
+                CheckOnClick = true,
+                IntegralHeight = false,
+                Dock = DockStyle.Fill,
+                HorizontalScrollbar = true,
+                BorderStyle = BorderStyle.FixedSingle,
+                Margin = System.Windows.Forms.Padding.Empty
+            };
+            choiceList.ItemCheck += ChoiceListItemCheck;
+
+            var footer = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false,
+                Margin = System.Windows.Forms.Padding.Empty,
+                Padding = new Padding(0, Pixels(4), 0, 0)
+            };
+            selectAll = PopupButton("全选");
+            clearSelection = PopupButton("清空");
+            selectAll.Click += (sender, args) => ApplySelection(choices);
+            clearSelection.Click += (sender, args) => ApplySelection(new string[0]);
+            footer.Controls.Add(selectAll);
+            footer.Controls.Add(clearSelection);
+            popupLayout.Controls.Add(choiceList, 0, 0);
+            popupLayout.Controls.Add(footer, 0, 1);
+
+            var host = new ToolStripControlHost(popupLayout)
+            {
+                AutoSize = false,
+                Size = popupLayout.Size,
+                Margin = System.Windows.Forms.Padding.Empty,
+                Padding = System.Windows.Forms.Padding.Empty
+            };
+            popup.Items.Add(host);
+            Click += TogglePopup;
+            SetChoices(null, null);
+        }
+
+        internal string[] Selected
+        {
+            get { return choices.Where(value => selected.Contains(value)).ToArray(); }
+        }
+
+        internal event EventHandler SelectionChanged;
+
+        internal void SetChoices(IEnumerable<string> choices, IEnumerable<string> selected)
+        {
+            if (IsDisposed || Disposing)
+                return;
+            if (popup.Visible)
+                popup.Close(ToolStripDropDownCloseReason.CloseCalled);
+
+            this.choices.Clear();
+            foreach (string choice in choices ?? Enumerable.Empty<string>())
+            {
+                if (!String.IsNullOrWhiteSpace(choice) &&
+                    !this.choices.Contains(choice.Trim(), StringComparer.OrdinalIgnoreCase))
+                    this.choices.Add(choice.Trim());
+            }
+
+            this.selected.Clear();
+            if (selected != null)
+            {
+                foreach (string value in selected)
+                {
+                    if (!String.IsNullOrWhiteSpace(value))
+                    {
+                        string match = this.choices.FirstOrDefault(choice =>
+                            String.Equals(choice, value.Trim(), StringComparison.OrdinalIgnoreCase));
+                        if (match != null)
+                            this.selected.Add(match);
+                    }
+                }
+            }
+
+            binding = true;
+            try
+            {
+                choiceList.Items.Clear();
+                foreach (string choice in this.choices)
+                    choiceList.Items.Add(choice, this.selected.Contains(choice));
+
+                if (this.choices.Count == 0)
+                {
+                    choiceList.Items.Add("暂无可选项");
+                    choiceList.Enabled = false;
+                }
+                else
+                {
+                    choiceList.Enabled = true;
+                }
+
+                int rows = Math.Max(1, Math.Min(8, this.choices.Count));
+                int rowHeight = Math.Max(choiceList.ItemHeight, Pixels(25));
+                int listHeight = rows * rowHeight + Pixels(4);
+                int widest = 0;
+                foreach (string choice in this.choices)
+                    widest = Math.Max(widest, TextRenderer.MeasureText(choice, Font).Width + Pixels(38));
+                choiceList.HorizontalExtent = widest;
+
+                int width = Math.Max(Pixels(260), Math.Min(Pixels(420), widest + Pixels(18)));
+                int height = listHeight + Pixels(48);
+                popupLayout.Size = new Size(width, height);
+                popup.Items[0].Size = popupLayout.Size;
+            }
+            finally
+            {
+                binding = false;
+            }
+
+            UpdateButtonText();
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            if (!Enabled && popup != null && popup.Visible)
+                popup.Close(ToolStripDropDownCloseReason.CloseCalled);
+        }
+
+        protected override void OnFontChanged(EventArgs e)
+        {
+            base.OnFontChanged(e);
+            if (popupLayout != null)
+                popupLayout.Font = Font;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (popup.Visible)
+                    popup.Close(ToolStripDropDownCloseReason.CloseCalled);
+                popup.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private void TogglePopup(object sender, EventArgs e)
+        {
+            if (!Enabled || IsDisposed || Disposing)
+                return;
+
+            if (popup.Visible)
+            {
+                popup.Close(ToolStripDropDownCloseReason.CloseCalled);
+                return;
+            }
+
+            popup.Show(this, new Point(0, Height), ToolStripDropDownDirection.BelowRight);
+            choiceList.Focus();
+        }
+
+        private void ChoiceListItemCheck(object sender, ItemCheckEventArgs e)
+        {
+            if (binding || e.Index < 0 || e.Index >= choices.Count)
+                return;
+
+            string choice = choices[e.Index];
+            bool wasSelected = selected.Contains(choice);
+            bool willBeSelected = e.NewValue == CheckState.Checked;
+            if (wasSelected == willBeSelected)
+                return;
+
+            if (willBeSelected)
+                selected.Add(choice);
+            else
+                selected.Remove(choice);
+
+            UpdateButtonText();
+            RaiseSelectionChanged();
+        }
+
+        private void ApplySelection(IEnumerable<string> values)
+        {
+            var next = new HashSet<string>(values ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+            bool changed = !selected.SetEquals(next);
+
+            binding = true;
+            try
+            {
+                selected.Clear();
+                foreach (string choice in choices)
+                {
+                    bool check = next.Contains(choice);
+                    if (check)
+                        selected.Add(choice);
+                    int index = choiceList.Items.IndexOf(choice);
+                    if (index >= 0 && choiceList.GetItemChecked(index) != check)
+                        choiceList.SetItemChecked(index, check);
+                }
+            }
+            finally
+            {
+                binding = false;
+            }
+
+            UpdateButtonText();
+            if (changed)
+                RaiseSelectionChanged();
+        }
+
+        private void UpdateButtonText()
+        {
+            int count = selected.Count(value => choices.Contains(value, StringComparer.OrdinalIgnoreCase));
+            if (count == 0)
+                Text = emptyText;
+            else if (count == choices.Count && choices.Count > 0 && allText != null)
+                Text = allText;
+            else if (count == 1)
+                Text = Selected[0];
+            else
+                Text = count.ToString(CultureInfo.CurrentCulture) + countUnit;
+
+            selectAll.Enabled = choices.Count > 0 && count < choices.Count;
+            clearSelection.Enabled = count > 0;
+        }
+
+        private void RaiseSelectionChanged()
+        {
+            EventHandler handler = SelectionChanged;
+            if (handler != null)
+                handler(this, EventArgs.Empty);
+        }
+
+        private Button PopupButton(string text)
+        {
+            return new Button
+            {
+                Text = text,
+                AutoSize = false,
+                Width = Pixels(54),
+                Height = Pixels(25),
+                Margin = new Padding(Pixels(3), 0, 0, 0)
+            };
+        }
+
+        private int Pixels(int logical)
+        {
+            return Math.Max(1, (int)Math.Round(logical * dpi / 96.0));
+        }
+    }
+
+    internal sealed class StockTree : TreeView
+    {
+        private const int DetailCount = 3;
+        private readonly int dpi;
+
+        internal StockTree(int dpi)
+        {
+            this.dpi = dpi > 0 ? dpi : 96;
+            HideSelection = false;
+            FullRowSelect = true;
+            ShowPlusMinus = true;
+            ShowRootLines = true;
+            Indent = Pixels(17);
+            ItemHeight = Math.Max(Font.Height + Pixels(4), Pixels(24));
+            DoubleBuffered = true;
+            AccessibleName = "GPU 实例库存及主机配置";
+            NodeMouseClick += HandleNodeMouseClick;
+        }
+
+        internal void ShowStock(HostStock[] market, HostStock existing, string existingName)
+        {
+            var rows = new List<StockRow>();
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            if (market != null)
+            {
+                for (int i = 0; i < market.Length; i++)
+                {
+                    HostStock stock = market[i];
+                    if (stock != null)
+                        rows.Add(CreateRow(stock, false, null, i, keys));
+                }
+            }
+            if (existing != null)
+                rows.Add(CreateRow(existing, true, existingName, 0, keys));
+
+            var previousNodes = Nodes.Cast<TreeNode>().ToList();
+            var previousByKey = previousNodes.ToDictionary(node => (string)node.Tag, StringComparer.Ordinal);
+            var nextNodes = new List<TreeNode>(rows.Count);
+            bool structureChanged = previousNodes.Count != rows.Count;
+            bool changed = structureChanged;
+
+            for (int i = 0; i < rows.Count; i++)
+            {
+                StockRow row = rows[i];
+                TreeNode node;
+                if (!previousByKey.TryGetValue(row.Key, out node))
+                {
+                    node = new TreeNode();
+                    structureChanged = true;
+                    changed = true;
+                }
+                else if (!String.Equals((string)node.Tag, row.Key, StringComparison.Ordinal) || i >= previousNodes.Count ||
+                    !Object.ReferenceEquals(previousNodes[i], node))
+                {
+                    structureChanged = true;
+                    changed = true;
+                }
+
+                if (!String.Equals(node.Text, row.Text, StringComparison.Ordinal) || node.Nodes.Count != DetailCount)
+                    changed = true;
+                for (int detail = 0; detail < row.Details.Length; detail++)
+                {
+                    if (detail >= node.Nodes.Count ||
+                        !String.Equals(node.Nodes[detail].Text, row.Details[detail], StringComparison.Ordinal))
+                        changed = true;
+                }
+                nextNodes.Add(node);
+            }
+
+            if (!changed)
+                return;
+
+            var expanded = new HashSet<string>(previousNodes.Where(node => node.IsExpanded)
+                .Select(node => (string)node.Tag), StringComparer.Ordinal);
+            string selectedTag = TagOf(SelectedNode);
+            string topTag = TagOf(TopNode);
+
+            BeginUpdate();
+            try
+            {
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    StockRow row = rows[i];
+                    TreeNode node = nextNodes[i];
+                    node.Tag = row.Key;
+                    node.Text = row.Text;
+                    while (node.Nodes.Count > row.Details.Length)
+                        node.Nodes.RemoveAt(node.Nodes.Count - 1);
+                    for (int detail = 0; detail < row.Details.Length; detail++)
+                    {
+                        string detailTag = row.Key + "/detail/" + detail.ToString(CultureInfo.InvariantCulture);
+                        if (detail >= node.Nodes.Count)
+                            node.Nodes.Add(new TreeNode());
+                        node.Nodes[detail].Tag = detailTag;
+                        node.Nodes[detail].Text = row.Details[detail];
+                    }
+                }
+
+                if (structureChanged)
+                {
+                    Nodes.Clear();
+                    foreach (TreeNode node in nextNodes)
+                        Nodes.Add(node);
+
+                    foreach (TreeNode node in nextNodes)
+                    {
+                        if (expanded.Contains((string)node.Tag))
+                            node.Expand();
+                    }
+
+                    TreeNode selectedNode = FindNode(nextNodes, selectedTag);
+                    if (selectedNode != null)
+                        SelectedNode = selectedNode;
+                    TreeNode topNode = FindNode(nextNodes, topTag);
+                    if (topNode != null)
+                        TopNode = topNode;
+                }
+            }
+            finally
+            {
+                EndUpdate();
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Enter && SelectedNode != null && SelectedNode.Level == 0)
+            {
+                Toggle(SelectedNode);
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        private void HandleNodeMouseClick(object sender, TreeNodeMouseClickEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left || e.Node == null || e.Node.Level != 0)
+                return;
+
+            TreeViewHitTestInfo hit = HitTest(e.Location);
+            if ((hit.Location & (TreeViewHitTestLocations.PlusMinus |
+                TreeViewHitTestLocations.Image | TreeViewHitTestLocations.StateImage)) != 0)
+                return;
+
+            if (!Object.ReferenceEquals(SelectedNode, e.Node))
+                SelectedNode = e.Node;
+            Toggle(e.Node);
+        }
+
+        private void Toggle(TreeNode node)
+        {
+            if (node.IsExpanded)
+                node.Collapse();
+            else
+                node.Expand();
+        }
+
+        private static StockRow CreateRow(HostStock stock, bool isExisting, string existingName,
+            int index, HashSet<string> usedKeys)
+        {
+            string identity = !String.IsNullOrWhiteSpace(stock.Id) ? stock.Id.Trim() :
+                FirstNonEmpty(existingName, stock.Name, stock.Region + "|" + stock.Gpu + "|" + index.ToString(CultureInfo.InvariantCulture));
+            string scope = isExisting ? "existing" : "market";
+            string key = scope + ":" + Uri.EscapeDataString(identity);
+            string uniqueKey = key;
+            int duplicate = 2;
+            while (!usedKeys.Add(uniqueKey))
+                uniqueKey = key + "#" + (duplicate++).ToString(CultureInfo.InvariantCulture);
+
+            string displayName = isExisting ? FirstNonEmpty(existingName, stock.Name) : stock.Name;
+            var parts = new List<string>();
+            if (isExisting)
+                parts.Add("已有实例");
+            parts.Add(Available(stock.Region));
+            parts.Add(Available(stock.Gpu));
+            parts.Add(Available(displayName));
+            parts.Add("空闲 " + stock.IdleCards.ToString(CultureInfo.CurrentCulture) + " 张");
+
+            string total = stock.TotalCards.HasValue
+                ? stock.TotalCards.Value.ToString(CultureInfo.CurrentCulture)
+                : "未知";
+            var details = new[]
+            {
+                "CPU 型号：" + Available(stock.CpuModel),
+                "每卡配置：CPU " + (stock.CpuPerGpu.HasValue
+                    ? stock.CpuPerGpu.Value.ToString("0.##", CultureInfo.CurrentCulture) + " 核"
+                    : "未知") + " · 内存 " + FormatGiB(stock.MemoryPerGpuBytes) +
+                    " · 显存 " + FormatGiB(stock.GpuMemoryBytes),
+                "显卡卡数：空闲 " + stock.IdleCards.ToString(CultureInfo.CurrentCulture) +
+                    " / 总数 " + total
+            };
+            return new StockRow(uniqueKey, String.Join(" · ", parts), details);
+        }
+
+        private static string FormatGiB(long? bytes)
+        {
+            if (!bytes.HasValue || bytes.Value < 0)
+                return "未知";
+            return (bytes.Value / 1073741824d).ToString("0.##", CultureInfo.CurrentCulture) + " GiB";
+        }
+
+        private static string Available(string value)
+        {
+            return String.IsNullOrWhiteSpace(value) ? "未知" : value.Trim();
+        }
+
+        private static string FirstNonEmpty(params string[] values)
+        {
+            return values.FirstOrDefault(value => !String.IsNullOrWhiteSpace(value)) ?? String.Empty;
+        }
+
+        private static string TagOf(TreeNode node)
+        {
+            return node == null ? null : node.Tag as string;
+        }
+
+        private static TreeNode FindNode(IEnumerable<TreeNode> nodes, string tag)
+        {
+            if (tag == null)
+                return null;
+            foreach (TreeNode node in nodes)
+            {
+                if (String.Equals(TagOf(node), tag, StringComparison.Ordinal))
+                    return node;
+                TreeNode child = FindNode(node.Nodes.Cast<TreeNode>(), tag);
+                if (child != null)
+                    return child;
+            }
+            return null;
+        }
+
+        private int Pixels(int logical)
+        {
+            return Math.Max(1, (int)Math.Round(logical * dpi / 96.0));
+        }
+
+        private sealed class StockRow
+        {
+            internal StockRow(string key, string text, string[] details)
+            {
+                Key = key;
+                Text = text;
+                Details = details;
+            }
+
+            internal string Key;
+            internal string Text;
+            internal string[] Details;
+        }
+    }
+}
