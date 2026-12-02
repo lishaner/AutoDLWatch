@@ -39,18 +39,22 @@ namespace AutoDLWatch
         private readonly Label existingResult = MessageLabel();
         private readonly Label lastMatch = MessageLabel();
         private readonly Label modelHint = MessageLabel();
+        private readonly Label billingStatus = MessageLabel();
         private readonly System.Windows.Forms.Timer regionDebounce = new System.Windows.Forms.Timer { Interval = 300 };
         private readonly TaskbarAlert taskbarAlert;
         private readonly Button start;
         private readonly Button pause;
         private readonly Button refreshCatalog;
         private readonly Button refreshInstances;
+        private readonly Button rentAndStart;
+        private readonly Button startExisting;
         private readonly AppSettings settings;
 
         private RegionGroup[] regions = new RegionGroup[0];
         private string[] modelCatalog = new string[0];
         private CancellationTokenSource operation;
         private CancellationTokenSource regionLookup;
+        private CancellationTokenSource billingOperation;
         private bool needsRegionModels;
         private bool polling;
         private bool bindingInstances;
@@ -80,6 +84,7 @@ namespace AutoDLWatch
             stockTree = new StockTree(layoutDpi) { Name = "matchingHosts", AccessibleName = "符合条件的主机，点主机展开配置" };
             lastMatch.Name = "lastStock";
             modelHint.Name = "modelHint";
+            status.Name = "pollStatus";
 
             token.Text = savedToken;
             remember.Checked = savedToken.Length > 0;
@@ -102,12 +107,17 @@ namespace AutoDLWatch
             pause.Name = "pauseMonitoring";
             refreshCatalog = ActionButton("刷新型号和地区", async () => await RefreshCatalogAsync(), 116);
             refreshInstances = ActionButton("读取实例", async () => await RefreshInstancesAsync(), 84);
+            rentAndStart = ActionButton("租用并开机…", async () => await OpenRentalAsync(), 104);
+            rentAndStart.Name = "rentAndStart";
+            startExisting = ActionButton("开机…", async () => await OpenExistingStartupAsync(), 75);
+            startExisting.Name = "startExisting";
             AcceptButton = start;
 
             taskbarAlert = new TaskbarAlert(this);
             BuildLayout();
             regionDebounce.Tick += async (sender, args) => await RefreshRegionGpuChoicesAsync();
             region.SelectionChanged += (sender, args) => RequestRegionModelRefresh();
+            stockTree.AfterSelect += (sender, args) => UpdateBillingButtons();
             marketEnabled.CheckedChanged += async (sender, args) =>
             {
                 SetRow(marketResult, marketEnabled.Checked ? "待查询" : "未启用");
@@ -127,6 +137,7 @@ namespace AutoDLWatch
                 var selected = existing.SelectedItem as ExistingInstance;
                 if (!bindingInstances && selected != null)
                     SetNumber(existingCards, selected.Cards);
+                UpdateBillingButtons();
             };
             token.TextChanged += (sender, args) => AccountChanged();
             subAccount.CheckedChanged += (sender, args) => AccountChanged();
@@ -153,7 +164,7 @@ namespace AutoDLWatch
             root.Padding = Spacing(18, 12, 18, 4);
             viewport.Controls.Add(root);
             Controls.Add(viewport);
-            var footer = Grid(3, Stretch());
+            var footer = Grid(4, Stretch());
             footer.Dock = DockStyle.Bottom;
             footer.Padding = Spacing(18, 3, 18, 8);
             Controls.Add(footer);
@@ -191,7 +202,7 @@ namespace AutoDLWatch
                 number.Anchor = AnchorStyles.Left;
             }
             refreshCatalog.Margin = Padding.Empty;
-            refreshInstances.Margin = Padding.Empty;
+            startExisting.Margin = Padding.Empty;
 
             var market = Grid(1, Fit(), Stretch(53), Fit(), Stretch(47), Fit(), Fit(), Fit());
             market.Controls.AddRange(new Control[] { Caption("地区"), region, Caption("型号"), gpu,
@@ -204,8 +215,8 @@ namespace AutoDLWatch
             marketOptions.Controls.Add(modelHint, 0, 1);
             root.Controls.Add(Section("租用新实例 · 按量计费", marketOptions, marketEnabled), 0, 2);
 
-            var instances = Grid(1, Stretch(), Fit(), Fit(), Fit());
-            instances.Controls.AddRange(new Control[] { existing, Caption("提醒卡数"), existingCards, refreshInstances });
+            var instances = Grid(1, Stretch(), Fit(), Fit(), Fit(), Fit());
+            instances.Controls.AddRange(new Control[] { existing, Caption("提醒卡数"), existingCards, refreshInstances, startExisting });
             root.Controls.Add(Section("已有容器实例", instances, existingEnabled), 0, 3);
 
             foreach (Label label in new[] { status, marketResult, existingResult, lastMatch })
@@ -220,15 +231,18 @@ namespace AutoDLWatch
             stockTree.Margin = Spacing(0, 5, 0, 0);
             stockTree.Visible = false;
             inventory.Controls.Add(stockTree, 0, 1);
-            root.Controls.Add(Section("最近查询", inventory), 0, 4);
+            rentAndStart.Margin = Padding.Empty;
+            root.Controls.Add(Section("最近查询", inventory, rentAndStart), 0, 4);
 
             seconds.Margin = Spacing(0, 4, 8, 0);
-            var actions = Row(Caption("轮询间隔", 7), seconds, Caption("秒", 7), start, pause,
-                ActionButton("测试闪烁", TestTaskbarAlert, 90));
+            var actions = Row(Caption("轮询间隔", 7), seconds, Caption("秒", 7), start, pause);
             actions.Margin = Spacing(0, 1, 0, 4);
             footer.Controls.Add(actions, 0, 0);
             footer.Controls.Add(status, 0, 1);
             footer.Controls.Add(lastMatch, 0, 2);
+            billingStatus.MinimumSize = new Size(0, Pixels(23));
+            billingStatus.Visible = false;
+            footer.Controls.Add(billingStatus, 0, 3);
 
             Size working = Screen.FromControl(this).WorkingArea.Size;
             int width = Math.Min(Pixels(778), Math.Max(Pixels(280), working.Width - Pixels(28)));
@@ -289,7 +303,7 @@ namespace AutoDLWatch
             needsRegionModels = marketEnabled.Checked && regions.Length > 0;
             if (!needsRegionModels)
                 SetModelHint("");
-            else if (!exiting && operation == null)
+            else if (!exiting && operation == null && billingOperation == null)
             {
                 SetModelHint("正在按地区更新 GPU 型号…");
                 regionDebounce.Start();
@@ -310,7 +324,7 @@ namespace AutoDLWatch
         private async Task RefreshRegionGpuChoicesAsync()
         {
             regionDebounce.Stop();
-            if (exiting || operation != null || !needsRegionModels)
+            if (exiting || operation != null || billingOperation != null || !needsRegionModels)
                 return;
 
             needsRegionModels = false;
@@ -512,9 +526,26 @@ namespace AutoDLWatch
                 int retryAfter = Math.Max(marketError == null ? 0 : marketError.RetryAfterSeconds.GetValueOrDefault(),
                     existingError == null ? 0 : existingError.RetryAfterSeconds.GetValueOrDefault());
                 int wait = PollBackoff.NextSeconds(interval, failures, retryAfter);
-                string description = (incomplete ? "查询未完成，" : "查询完成，") + wait + " 秒后刷新。";
-                SetStatus(description + (settingsSaved ? "" : " 本机设置保存失败。"), incomplete || !settingsSaved);
-                await Task.Delay(TimeSpan.FromSeconds(wait), cancellation);
+                await WaitForNextRoundAsync(wait, incomplete, settingsSaved, cancellation);
+            }
+        }
+
+        private async Task WaitForNextRoundAsync(int waitSeconds, bool incomplete, bool settingsSaved, CancellationToken cancellation)
+        {
+            string prefix = incomplete ? "查询未完成，" : "查询完成，";
+            string suffix = settingsSaved ? "" : " 本机设置保存失败。";
+            long waitMilliseconds = waitSeconds * 1000L;
+            var elapsed = Stopwatch.StartNew();
+            while (true)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                long remaining = waitMilliseconds - elapsed.ElapsedMilliseconds;
+                if (remaining <= 0)
+                    return;
+
+                long secondsLeft = (remaining + 999) / 1000;
+                SetStatus(prefix + secondsLeft + " 秒后刷新。" + suffix, incomplete || !settingsSaved);
+                await Task.Delay((int)Math.Min(1000, remaining), cancellation);
             }
         }
 
@@ -540,6 +571,8 @@ namespace AutoDLWatch
                 {
                     string cards = existingStock.IdleCards.HasValue ? "空闲 " + existingStock.IdleCards.Value + " 张" : "余量未知";
                     text = current.Name + " · " + cards + " · " + existingStock.Detail;
+                    if (existingStock.Host != null && existingStock.Host.InstanceHourlyTotal.HasValue)
+                        text += " · ¥" + existingStock.Host.InstanceHourlyTotal.Value.ToString("0.###") + "/小时";
                     if (existingReady)
                         availableExisting = current.Name + " · " + cards;
                 }
@@ -549,6 +582,7 @@ namespace AutoDLWatch
             HostStock existingHost = existingReady ? existingStock.Host : null;
             stockTree.ShowStock(marketStock, existingHost, current == null ? "" : current.Name);
             stockTree.Visible = marketReady || existingHost != null;
+            UpdateBillingButtons();
             latestRoundHasStock = marketReady || existingReady;
             if (latestRoundHasStock)
             {
@@ -571,9 +605,99 @@ namespace AutoDLWatch
                 + hosts.Select(host => host.Region).Distinct().Count() + " 个地区";
         }
 
+        private Task OpenRentalAsync()
+        {
+            HostStock host = stockTree.SelectedMarketHost;
+            if (host == null)
+                return Task.FromResult(false);
+            int cards = (int)marketCards.Value;
+            return RunBillingAsync(async (authorization, useSubAccount, cancellation) =>
+            {
+                SetBillingStatus("正在读取当前报价和公共镜像…");
+                RentalImage[] images = await api.GetRentalImagesAsync(useSubAccount, authorization, host, cancellation);
+                if (images.Length == 0)
+                    throw new AutoDlException("这台主机暂无可选公共镜像。可在官网查看其他镜像。");
+                decimal quote = await api.GetRentalHourlyQuoteAsync(useSubAccount, authorization, host, cards, cancellation);
+                cancellation.ThrowIfCancellationRequested();
+                RentalImage image = BillingDialogs.ConfirmNewRental(this, host, cards, quote, images);
+                if (image == null)
+                {
+                    SetBillingStatus("已取消新租。");
+                    return;
+                }
+
+                SetBillingStatus("正在向 AutoDL 提交租用请求…");
+                string id = await api.SubmitNewRentalAsync(useSubAccount, authorization, host, cards, image, quote, cancellation);
+                cancellation.ThrowIfCancellationRequested();
+                SetBillingStatus("已提交租用请求。实例 " + id + "，可在 AutoDL 实例页查看开机进度。");
+            });
+        }
+
+        private Task OpenExistingStartupAsync()
+        {
+            var instance = existing.SelectedItem as ExistingInstance;
+            if (instance == null)
+                return Task.FromResult(false);
+            return RunBillingAsync(async (authorization, useSubAccount, cancellation) =>
+            {
+                SetBillingStatus("正在核对实例状态、卡数和报价…");
+                StartupQuote quote = await api.GetInstanceStartupQuoteAsync(useSubAccount, authorization, instance, cancellation);
+                cancellation.ThrowIfCancellationRequested();
+                if (!BillingDialogs.ConfirmInstanceStartup(this, quote))
+                {
+                    SetBillingStatus("已取消开机。");
+                    return;
+                }
+
+                SetBillingStatus("正在向 AutoDL 提交开机请求…");
+                await api.SubmitInstanceStartupAsync(useSubAccount, authorization, instance, quote, cancellation);
+                cancellation.ThrowIfCancellationRequested();
+                SetBillingStatus("已提交「" + quote.InstanceName + "」的开机请求，可在 AutoDL 实例页查看进度。");
+            });
+        }
+
+        private async Task RunBillingAsync(Func<string, bool, CancellationToken, Task> action)
+        {
+            if (!CanStartBilling())
+                return;
+            if (regionDebounce.Enabled || regionLookup != null)
+                needsRegionModels = true;
+            StopRegionModelRefresh();
+            var source = new CancellationTokenSource();
+            billingOperation = source;
+            UpdateControls();
+            try
+            {
+                string authorization = AutoDlClient.ReadToken(token.Text);
+                await action(authorization, subAccount.Checked, source.Token);
+            }
+            catch (AutoDlException error)
+            {
+                if (!exiting)
+                    SetBillingStatus(error.Message, true);
+            }
+            catch (OperationCanceledException)
+            {
+                if (!exiting)
+                    SetBillingStatus("操作已中止。请在 AutoDL 实例页核对当前状态。", true);
+            }
+            finally
+            {
+                billingOperation = null;
+                source.Dispose();
+                if (!exiting)
+                {
+                    if (needsRegionModels)
+                        RequestRegionModelRefresh();
+                    else
+                        UpdateControls();
+                }
+            }
+        }
+
         private async Task RunOperationAsync(Func<CancellationToken, Task> run, bool monitor = false)
         {
-            if (operation != null || exiting)
+            if (operation != null || billingOperation != null || exiting)
                 return;
 
             if (regionDebounce.Enabled || regionLookup != null)
@@ -632,16 +756,31 @@ namespace AutoDLWatch
 
         private void UpdateControls()
         {
-            bool idle = operation == null;
+            bool idle = operation == null && billingOperation == null;
             token.Enabled = remember.Enabled = subAccount.Enabled = marketEnabled.Enabled = existingEnabled.Enabled = idle;
             refreshCatalog.Enabled = refreshInstances.Enabled = seconds.Enabled = idle;
             region.Enabled = idle && marketEnabled.Checked && regions.Length > 0;
             gpu.Enabled = region.Enabled && region.Selected.Length > 0 && !needsRegionModels && regionLookup == null;
             marketCards.Enabled = idle && marketEnabled.Checked;
-            existing.Enabled = existingCards.Enabled = idle && existingEnabled.Checked;
+            existing.Enabled = idle && (existingEnabled.Checked || existing.Items.Count > 0);
+            existingCards.Enabled = idle && existingEnabled.Checked;
             start.Enabled = idle;
             start.BackColor = idle ? Accent : Color.FromArgb(219, 230, 232);
             pause.Enabled = polling && operation != null && !operation.IsCancellationRequested;
+            UpdateBillingButtons();
+        }
+
+        private bool CanStartBilling()
+        {
+            return !exiting && billingOperation == null && (operation == null || (polling && !operation.IsCancellationRequested));
+        }
+
+        private void UpdateBillingButtons()
+        {
+            bool ready = CanStartBilling() && token.Text.Length > 0;
+            HostStock host = stockTree.SelectedMarketHost;
+            rentAndStart.Enabled = ready && stockTree.Visible && host != null && host.Id.Length > 0;
+            startExisting.Enabled = ready && existing.SelectedItem is ExistingInstance;
         }
 
         private bool SaveSettings(string authorization)
@@ -675,12 +814,6 @@ namespace AutoDLWatch
                 SetStatus("无法写入本机设置。", true);
                 return false;
             }
-        }
-
-        private void TestTaskbarAlert()
-        {
-            WindowState = FormWindowState.Minimized;
-            taskbarAlert.Begin("AutoDL 闪烁测试");
         }
 
         private void ShowWindow()
@@ -725,6 +858,8 @@ namespace AutoDLWatch
             StopRegionModelRefresh();
             if (operation != null)
                 operation.Cancel();
+            if (billingOperation != null)
+                billingOperation.Cancel();
             taskbarAlert.Clear();
             string authorization = null;
             if (remember.Checked && token.Text.Length > 0)
@@ -759,6 +894,12 @@ namespace AutoDLWatch
         private void SetStatus(string message, bool caution = false)
         {
             SetRow(status, message, caution: caution);
+        }
+
+        private void SetBillingStatus(string message, bool caution = false)
+        {
+            SetRow(billingStatus, message, caution: caution);
+            billingStatus.Visible = true;
         }
 
         private static void SetRow(Label target, string text, bool ready = false, bool caution = false)

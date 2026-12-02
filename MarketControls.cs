@@ -33,7 +33,7 @@ namespace AutoDLWatch
             AutoEllipsis = true;
             AccessibleName = this.emptyText;
             Height = Pixels(30);
-            Padding = new Padding(Pixels(7), 0, Pixels(7), 0);
+            Padding = new Padding(Pixels(7), 0, Pixels(24), 0);
 
             popup = new ToolStripDropDown
             {
@@ -171,6 +171,25 @@ namespace AutoDLWatch
             UpdateButtonText();
         }
 
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            int x = ClientSize.Width - Pixels(14);
+            int y = ClientSize.Height / 2;
+            int horizontal = Pixels(4);
+            int vertical = Pixels(2);
+            var smoothing = e.Graphics.SmoothingMode;
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var pen = new Pen(Enabled ? SystemColors.ControlText : SystemColors.GrayText, dpi / 96f))
+            {
+                e.Graphics.DrawLines(pen, new[] {
+                    new Point(x - horizontal, y - vertical), new Point(x, y + vertical),
+                    new Point(x + horizontal, y - vertical)
+                });
+            }
+            e.Graphics.SmoothingMode = smoothing;
+        }
+
         protected override void OnEnabledChanged(EventArgs e)
         {
             base.OnEnabledChanged(e);
@@ -305,6 +324,7 @@ namespace AutoDLWatch
     {
         private const int DetailCount = 3;
         private readonly int dpi;
+        private readonly Dictionary<string, HostStock> marketByKey = new Dictionary<string, HostStock>(StringComparer.Ordinal);
 
         internal StockTree(int dpi)
         {
@@ -324,13 +344,18 @@ namespace AutoDLWatch
         {
             var rows = new List<StockRow>();
             var keys = new HashSet<string>(StringComparer.Ordinal);
+            marketByKey.Clear();
             if (market != null)
             {
                 for (int i = 0; i < market.Length; i++)
                 {
                     HostStock stock = market[i];
                     if (stock != null)
-                        rows.Add(CreateRow(stock, false, null, i, keys));
+                    {
+                        StockRow row = CreateRow(stock, false, null, i, keys);
+                        rows.Add(row);
+                        marketByKey.Add(row.Key, stock);
+                    }
                 }
             }
             if (existing != null)
@@ -425,6 +450,19 @@ namespace AutoDLWatch
             }
         }
 
+        internal HostStock SelectedMarketHost
+        {
+            get
+            {
+                TreeNode row = SelectedNode;
+                if (row != null && row.Parent != null)
+                    row = row.Parent;
+                string key = TagOf(row);
+                HostStock host;
+                return key != null && marketByKey.TryGetValue(key, out host) ? host : null;
+            }
+        }
+
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
@@ -479,6 +517,11 @@ namespace AutoDLWatch
             parts.Add(Available(stock.Gpu));
             parts.Add(Available(displayName));
             parts.Add("空闲 " + stock.IdleCards.ToString(CultureInfo.CurrentCulture) + " 张");
+            decimal? price = isExisting ? stock.InstanceHourlyTotal : stock.ListedHourlyPerCard;
+            if (price.HasValue)
+                parts.Add("¥" + price.Value.ToString("0.###", CultureInfo.CurrentCulture) + (isExisting ? "/小时" : "/卡·小时"));
+            else if (!isExisting)
+                parts.Add("参考价暂缺");
 
             string total = stock.TotalCards.HasValue
                 ? stock.TotalCards.Value.ToString(CultureInfo.CurrentCulture)

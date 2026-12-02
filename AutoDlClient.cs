@@ -34,13 +34,15 @@ namespace AutoDLWatch
 
     internal sealed class ExistingInstance
     {
-        internal ExistingInstance(string id, string name, string gpu, string location, int cards)
+        internal ExistingInstance(string id, string name, string gpu, string location, int cards, string chargeType = "", string status = "")
         {
             Id = id;
             Name = name.Length == 0 ? id : name;
             Gpu = gpu;
             Location = location;
             Cards = cards;
+            ChargeType = chargeType;
+            Status = status;
         }
 
         internal string Id { get; private set; }
@@ -48,6 +50,8 @@ namespace AutoDLWatch
         internal string Gpu { get; private set; }
         internal string Location { get; private set; }
         internal int Cards { get; private set; }
+        internal string ChargeType { get; private set; }
+        internal string Status { get; private set; }
 
         public override string ToString()
         {
@@ -57,20 +61,23 @@ namespace AutoDLWatch
 
     internal sealed class AutoDlException : Exception
     {
-        internal AutoDlException(string message, bool authorizationFailed = false, bool limited = false, int? retryAfterSeconds = null)
+        internal AutoDlException(string message, bool authorizationFailed = false, bool limited = false, int? retryAfterSeconds = null,
+            string code = null)
             : base(message)
         {
             AuthorizationFailed = authorizationFailed;
             Limited = limited;
             RetryAfterSeconds = retryAfterSeconds;
+            Code = code;
         }
 
         internal bool AuthorizationFailed { get; private set; }
         internal bool Limited { get; private set; }
         internal int? RetryAfterSeconds { get; private set; }
+        internal string Code { get; private set; }
     }
 
-    internal sealed class AutoDlClient : IDisposable
+    internal sealed partial class AutoDlClient : IDisposable
     {
         private const string BaseUrl = "https://www.autodl.com/api/v1";
         internal const string MarketPage = "https://www.autodl.com/create";
@@ -275,7 +282,8 @@ namespace AutoDLWatch
                     string location = (Text(row, "region_name") + " " + Text(row, "machine_alias")).Trim();
                     int cards = Math.Max(1, Number(row, "req_gpu_amount").GetValueOrDefault(1));
                     instances.Add(new ExistingInstance(id, Text(row, "name"),
-                        FirstText(row, "snapshot_gpu_alias_name", "user_define_gpu_name"), location, cards));
+                        FirstText(row, "snapshot_gpu_alias_name", "user_define_gpu_name"), location, cards,
+                        Text(row, "charge_type"), Text(row, "status")));
                 }
                 if (index >= Number(page, "max_page").GetValueOrDefault(index))
                     return instances.ToArray();
@@ -307,11 +315,33 @@ namespace AutoDLWatch
             long? gpuMemory = LongNumber(machine, "gpu_memory");
             if (!gpuMemory.HasValue && gpuInfo != null)
                 gpuMemory = LongNumber(gpuInfo, "memory");
+            string chargeType = Text(detail, "charge_type");
+            if (chargeType.Length == 0)
+                chargeType = instance.ChargeType;
+            decimal? price = null;
+            if (chargeType == "payg")
+            {
+                price = YuanPrice(detail, "payg_price");
+                if (!price.HasValue)
+                {
+                    try
+                    {
+                        string snapshotPath = AccountPath(subAccount, "/instance/snapshot") + "?instance_uuid=" + Uri.EscapeDataString(instance.Id);
+                        price = YuanPrice(Map(await CallAsync(snapshotPath, token, null, cancellation).ConfigureAwait(false)), "payg_price");
+                    }
+                    catch (AutoDlException error)
+                    {
+                        if (error.AuthorizationFailed || error.Limited)
+                            throw;
+                    }
+                }
+            }
             var host = new HostStock(FirstText(machine, "machine_id", "id", "uuid"),
                 FirstText(machine, "machine_alias", "machine_name", "name"), gpu,
                 FirstText(machine, "region_name"), idle.Value, NonNegativeNumber(machine, "gpu_number"),
                 baseInfo == null ? "" : FirstText(baseInfo, "cpu_name"), DecimalNumber(machine, "cpu_per_gpu"),
-                LongNumber(machine, "mem_per_gpu"), gpuMemory);
+                LongNumber(machine, "mem_per_gpu"), gpuMemory,
+                instanceHourlyTotal: price);
             return new Availability(idle, remark, host);
         }
 
@@ -363,7 +393,31 @@ namespace AutoDLWatch
             return new HostStock(id, name.Length == 0 ? id : name, gpu,
                 region == null ? regionName : region.Name, idle, NonNegativeNumber(row, "gpu_number"),
                 baseInfo == null ? "" : FirstText(baseInfo, "cpu_name"), DecimalNumber(row, "cpu_per_gpu"),
-                LongNumber(row, "mem_per_gpu"), LongNumber(row, "gpu_memory"));
+                LongNumber(row, "mem_per_gpu"), LongNumber(row, "gpu_memory"),
+                regionSign: sign, chipVendor: Text(row, "chip_corp"), listedHourlyPerCard: ListedHourlyPrice(row),
+                cpuArchitecture: Text(row, "cpu_arch"));
+        }
+
+        private static decimal? ListedHourlyPrice(IDictionary<string, object> row)
+        {
+            decimal? price = YuanPrice(row, "payg_price");
+            object data;
+            var skus = row.TryGetValue("machine_sku_info", out data) ? data as IList : null;
+            if (skus == null)
+                return price;
+            foreach (var item in skus)
+            {
+                var sku = item as IDictionary<string, object>;
+                if (sku != null && Text(sku, "type") == "payg")
+                    return YuanPrice(sku, "current_price") ?? price;
+            }
+            return price;
+        }
+
+        private static decimal? YuanPrice(IDictionary<string, object> row, string name)
+        {
+            decimal? units = DecimalNumber(row, name);
+            return units > 0 ? units / 1000m : null;
         }
 
         private static int MetadataScore(HostStock host)
@@ -376,6 +430,7 @@ namespace AutoDLWatch
             if (host.CpuPerGpu.HasValue) score++;
             if (host.MemoryPerGpuBytes.HasValue) score++;
             if (host.GpuMemoryBytes.HasValue) score++;
+            if (host.ListedHourlyPerCard.HasValue) score++;
             return score;
         }
 
@@ -399,7 +454,7 @@ namespace AutoDLWatch
             return subAccount ? "/sub_user" + path : path;
         }
 
-        private async Task<object> CallAsync(string path, string token, object body, CancellationToken cancellation)
+        private async Task<object> CallAsync(string path, string token, object body, CancellationToken cancellation, bool requireData = true)
         {
             var json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
             try
@@ -429,9 +484,10 @@ namespace AutoDLWatch
                             throw ExpiredToken();
                         if (code == "429" || code == "TooManyRequests" || code == "RateLimitExceeded")
                             throw new AutoDlException("AutoDL 暂时限制查询频率。", limited: true, retryAfterSeconds: retryAfter ?? 30);
-                        if (code != "Success" || !result.ContainsKey("data"))
-                            throw new AutoDlException("AutoDL 未返回查询数据，请检查网页控制台。");
-                        return result["data"];
+                        object data;
+                        if (code != "Success" || (!result.TryGetValue("data", out data) && requireData))
+                            throw new AutoDlException("AutoDL 未返回查询数据，请检查网页控制台。", code: code);
+                        return data;
                     }
                 }
             }
