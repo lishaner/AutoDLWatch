@@ -35,7 +35,7 @@ namespace AutoDLWatch
     internal sealed class ExistingInstance
     {
         internal ExistingInstance(string id, string name, string gpu, string location, int cards, string chargeType = "", string status = "",
-            decimal? hourlyRate = null)
+            decimal? hourlyRate = null, string machineId = "", string machineAlias = "")
         {
             Id = id;
             Name = name.Length == 0 ? id : name;
@@ -45,6 +45,8 @@ namespace AutoDLWatch
             ChargeType = chargeType;
             Status = status;
             HourlyRate = hourlyRate;
+            MachineId = machineId;
+            MachineAlias = machineAlias;
         }
 
         internal string Id { get; private set; }
@@ -55,6 +57,8 @@ namespace AutoDLWatch
         internal string ChargeType { get; private set; }
         internal string Status { get; private set; }
         internal decimal? HourlyRate { get; private set; }
+        internal string MachineId { get; private set; }
+        internal string MachineAlias { get; private set; }
 
         public override string ToString()
         {
@@ -292,12 +296,14 @@ namespace AutoDLWatch
                     string id = Text(row, "uuid");
                     if (id.Length == 0 || !known.Add(id))
                         continue;
-                    string location = (Text(row, "region_name") + " " + Text(row, "machine_alias")).Trim();
+                    string machineAlias = Text(row, "machine_alias").Trim();
+                    string location = (Text(row, "region_name") + " " + machineAlias).Trim();
                     int cards = Math.Max(1, Number(row, "req_gpu_amount").GetValueOrDefault(1));
                     string chargeType = Text(row, "charge_type");
                     instances.Add(new ExistingInstance(id, Text(row, "name"),
                         FirstText(row, "snapshot_gpu_alias_name", "user_define_gpu_name"), location, cards,
-                        chargeType, Text(row, "status"), chargeType == "payg" ? YuanPrice(row, "payg_price") : null));
+                        chargeType, Text(row, "status"), chargeType == "payg" ? YuanPrice(row, "payg_price") : null,
+                        Text(row, "machine_id").Trim(), machineAlias));
                 }
                 if (index >= Number(page, "max_page").GetValueOrDefault(index))
                     return instances.ToArray();
@@ -350,8 +356,21 @@ namespace AutoDLWatch
                     }
                 }
             }
-            var host = new HostStock(FirstText(machine, "machine_id", "id", "uuid"),
-                FirstText(machine, "machine_alias", "machine_name", "name"), gpu,
+            string machineId = FirstText(machine, "machine_id", "machine_uuid").Trim();
+            if (machineId.Length == 0)
+                machineId = Text(detail, "machine_id").Trim();
+            if (machineId.Length == 0)
+                machineId = FirstText(machine, "id", "uuid").Trim();
+
+            string machineName = Text(machine, "machine_alias").Trim();
+            if (machineName.Length == 0)
+                machineName = Text(detail, "machine_alias").Trim();
+            if (machineName.Length == 0 && machineId.Length > 0 && machineId == instance.MachineId)
+                machineName = instance.MachineAlias;
+            if (machineName.Length == 0)
+                machineName = FirstText(machine, "machine_name", "name");
+
+            var host = new HostStock(machineId, machineName, gpu,
                 FirstText(machine, "region_name"), idle.Value, NonNegativeNumber(machine, "gpu_number"),
                 baseInfo == null ? "" : FirstText(baseInfo, "cpu_name"), DecimalNumber(machine, "cpu_per_gpu"),
                 LongNumber(machine, "mem_per_gpu"), gpuMemory,

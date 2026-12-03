@@ -510,6 +510,8 @@ namespace AutoDLWatch
                 parts.Add("已有实例");
             parts.Add(Available(stock.Region));
             parts.Add(Available(stock.Gpu));
+            if (isExisting)
+                parts.Add(String.IsNullOrWhiteSpace(stock.Name) ? "主机编号未知" : stock.Name.Trim());
             parts.Add(Available(displayName));
             parts.Add("空闲 " + stock.IdleCards.ToString(CultureInfo.CurrentCulture) + " 张");
             decimal? price = isExisting ? stock.InstanceHourlyTotal : stock.ListedHourlyPerCard;
