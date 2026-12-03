@@ -31,6 +31,7 @@ namespace AutoDLWatch
         private readonly MultiSelectButton gpu;
         private readonly MultiSelectButton region;
         private readonly StockTree stockTree;
+        private readonly MarketDataPage marketDataPage;
         private readonly TabControl queryTabs = new TabControl { Name = "queryTabs" };
         private readonly TabPage stockTab = new TabPage("库存结果") { UseVisualStyleBackColor = true };
         private readonly TabPage ownedTab = new TabPage("已有实例") { UseVisualStyleBackColor = true };
@@ -121,6 +122,7 @@ namespace AutoDLWatch
             noGpuStartup.Name = "noGpuStartup";
             AcceptButton = start;
 
+            marketDataPage = new MarketDataPage(api, () => token.Text, () => subAccount.Checked, layoutDpi);
             taskbarAlert = new TaskbarAlert(this);
             BuildLayout();
             regionDebounce.Tick += async (sender, args) => await RefreshRegionGpuChoicesAsync();
@@ -175,16 +177,25 @@ namespace AutoDLWatch
         private void BuildLayout()
         {
             SuspendLayout();
-            var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+            var pages = new TabControl { Name = "workspaceTabs", Dock = DockStyle.Fill,
+                Padding = new Point(Pixels(13), Pixels(4)) };
+            var monitoringTab = new TabPage("库存监控") { BackColor = BackColor };
+            var marketDataTab = new TabPage("市场数据") { Name = "marketDataTab", BackColor = BackColor };
+            marketDataTab.Controls.Add(marketDataPage);
+            pages.TabPages.AddRange(new[] { monitoringTab, marketDataTab });
+            pages.SelectedIndexChanged += (sender, args) => AcceptButton = pages.SelectedTab == monitoringTab ? start : null;
+            Controls.Add(pages);
+
+            var viewport = new Panel { Name = "monitorViewport", Dock = DockStyle.Fill, AutoScroll = true };
             var root = Grid(5, Stretch());
             root.Dock = DockStyle.Top;
             root.Padding = Spacing(18, 12, 18, 4);
             viewport.Controls.Add(root);
-            Controls.Add(viewport);
+            monitoringTab.Controls.Add(viewport);
             var footer = Grid(4, Stretch());
             footer.Dock = DockStyle.Bottom;
             footer.Padding = Spacing(18, 3, 18, 8);
-            Controls.Add(footer);
+            monitoringTab.Controls.Add(footer);
 
             var header = Grid(1, Stretch(), Fit());
             header.Margin = Spacing(0, 0, 0, 9);
@@ -297,8 +308,12 @@ namespace AutoDLWatch
             int heightLimit = Math.Max(Pixels(200), working.Height - Pixels(45));
             ClientSize = new Size(width, heightLimit);
             ResumeLayout(true);
-            ClientSize = new Size(width, Math.Min(heightLimit, root.Height + footer.Height + Pixels(18)));
-            MinimumSize = SizeFromClientSize(new Size(Math.Min(width, Pixels(620)), Math.Min(ClientSize.Height, Pixels(310))));
+            Size pageArea = pages.DisplayRectangle.Size;
+            int tabHeight = Math.Max(0, pages.Height - pageArea.Height);
+            int tabWidth = Math.Max(0, pages.Width - pageArea.Width);
+            ClientSize = new Size(width, Math.Min(heightLimit, root.Height + footer.Height + tabHeight + Pixels(18)));
+            MinimumSize = SizeFromClientSize(new Size(Math.Min(width, Pixels(620) + tabWidth),
+                Math.Min(ClientSize.Height, Pixels(310) + tabHeight)));
         }
 
         private Task RefreshCatalogAsync()
@@ -323,6 +338,7 @@ namespace AutoDLWatch
 
             regions = availableRegions;
             modelCatalog = models;
+            marketDataPage.SetRegions(availableRegions);
             string[] names = regions.Select(item => item.Name).ToArray();
             region.SetChoices(names, selectedAreas);
             gpu.SetChoices(models, selectedGpus);
@@ -331,6 +347,7 @@ namespace AutoDLWatch
 
         private void AccountChanged()
         {
+            marketDataPage.ResetAccount();
             existing.Items.Clear();
             ownedInstances.Items.Clear();
             ownedInstances.Visible = false;

@@ -22,7 +22,7 @@ $references = @(
     '/r:System.Windows.Forms.dll'
 )
 $source = @('Program.cs', 'MainForm.cs', 'AutoDlClient.cs', 'BillingClient.cs', 'BillingDialogs.cs', 'MonitorLogic.cs',
-    'SettingsStore.cs', 'TaskbarAlert.cs', 'MarketControls.cs') |
+    'SettingsStore.cs', 'TaskbarAlert.cs', 'MarketControls.cs', 'MarketDataClient.cs', 'MarketDataPage.cs', 'MarketDataCsv.cs') |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
 $manifest = Join-Path $PSScriptRoot 'app.manifest'
 $icon = Join-Path $PSScriptRoot 'app.ico'
