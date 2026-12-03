@@ -27,7 +27,7 @@ namespace AutoDLWatch
     internal sealed class StartupQuote
     {
         internal StartupQuote(string instanceId, string instanceName, string gpu, int requiredCards, decimal hourlyTotal,
-            bool withoutGpu = false)
+            bool withoutGpu = false, string machineId = "", string machineName = "")
         {
             InstanceId = instanceId;
             InstanceName = instanceName;
@@ -35,6 +35,8 @@ namespace AutoDLWatch
             RequiredCards = requiredCards;
             HourlyTotal = hourlyTotal;
             WithoutGpu = withoutGpu;
+            MachineId = machineId ?? "";
+            MachineName = machineName ?? "";
         }
 
         internal string InstanceId { get; private set; }
@@ -43,6 +45,8 @@ namespace AutoDLWatch
         internal int RequiredCards { get; private set; }
         internal decimal HourlyTotal { get; private set; }
         internal bool WithoutGpu { get; private set; }
+        internal string MachineId { get; private set; }
+        internal string MachineName { get; private set; }
     }
 
     internal sealed partial class AutoDlClient
@@ -165,33 +169,52 @@ namespace AutoDLWatch
                 .ConfigureAwait(false));
             string state = Text(detail, "status");
             string chargeType = Text(detail, "charge_type");
-            if (state.Length == 0 || chargeType.Length == 0)
+            object machineData;
+            var machine = detail.TryGetValue("machine", out machineData) ? machineData as IDictionary<string, object> : null;
+            string machineId;
+            string machineName;
+            ResolveInstanceMachineIdentity(detail, instance, out machineId, out machineName);
+
+            ExistingInstance listed = null;
+            ExistingInstance[] visibleInstances = null;
+            if (state.Length == 0 || chargeType.Length == 0
+                || (machineId.Length == 0 && !String.IsNullOrEmpty(instance.MachineId)) || withoutGpu)
             {
-                var current = (await GetInstancesAsync(subAccount, token, cancellation).ConfigureAwait(false))
-                    .FirstOrDefault(item => item.Id == instance.Id);
-                if (current == null)
+                visibleInstances = await GetInstancesAsync(subAccount, token, cancellation).ConfigureAwait(false);
+                listed = visibleInstances.FirstOrDefault(item => item.Id == instance.Id);
+                if (listed == null)
                     throw new AutoDlException("当前账号已找不到这个实例，请刷新实例列表。");
                 if (state.Length == 0)
-                    state = current.Status;
+                    state = listed.Status;
                 if (chargeType.Length == 0)
-                    chargeType = current.ChargeType;
+                    chargeType = listed.ChargeType;
+                if (machineId.Length == 0)
+                    machineId = listed.MachineId;
+                if (machineName.Length == 0 && listed.MachineId.Length > 0 && listed.MachineId == machineId)
+                    machineName = listed.MachineAlias;
+                if (machineId.Length > 0 && listed.MachineId.Length > 0 && listed.MachineId != machineId)
+                    throw StartupMachineChanged();
             }
+            if (!String.IsNullOrEmpty(instance.MachineId) && (machineId.Length == 0 || machineId != instance.MachineId))
+                throw StartupMachineChanged();
             if (chargeType != "payg")
                 throw new AutoDlException("应用内开机适用于按量计费的普通容器实例。");
             bool ready = state == "shutdown" || (withoutGpu && new[] { "shutdown_by_starting_error", "shutdown_by_running_error",
                 "oss_merged", "created", "created_clone_success" }.Contains(state));
-            if (!ready)
+            if (!ready || (listed != null && IsInstanceActive(listed.Status)))
                 throw new AutoDlException("请确认该实例已关机。可以在 AutoDL 实例页查看当前状态。");
+
+            if (withoutGpu)
+                EnsureNoGpuStartupSlotAvailable(visibleInstances, instance.Id);
 
             string name = Text(detail, "name");
             if (name.Length == 0)
                 name = instance.Name;
             if (withoutGpu)
-                return new StartupQuote(instance.Id, name, "", 0, NoGpuHourlyRate, withoutGpu: true);
+                return new StartupQuote(instance.Id, name, "", 0, NoGpuHourlyRate, withoutGpu: true,
+                    machineId: machineId, machineName: machineName);
 
             int? cards = Number(detail, "req_gpu_amount");
-            object machineData;
-            var machine = detail.TryGetValue("machine", out machineData) ? machineData as IDictionary<string, object> : null;
             int? idle = machine == null ? null : Number(machine, "gpu_idle_num");
             if (!cards.HasValue || cards.Value < 1 || !idle.HasValue || idle.Value < cards.Value)
                 throw new AutoDlException("目前无法确认该实例所需的卡数，或主机空闲卡不足。");
@@ -202,18 +225,22 @@ namespace AutoDLWatch
             if (!price.HasValue)
                 throw new AutoDlException("AutoDL 未返回可确认的实例小时价，请在官网核对。");
             string model = FirstText(snapshot, "snapshot_gpu_alias_name", "gpu_name");
-            return new StartupQuote(instance.Id, name, model.Length == 0 ? instance.Gpu : model, cards.Value, price.Value);
+            return new StartupQuote(instance.Id, name, model.Length == 0 ? instance.Gpu : model, cards.Value, price.Value,
+                machineId: machineId, machineName: machineName);
         }
 
         internal async Task SubmitInstanceStartupAsync(bool subAccount, string token, ExistingInstance instance, StartupQuote quote,
-            CancellationToken cancellation)
+            CancellationToken cancellation, bool requireSamePrice = false)
         {
             if (quote == null || instance == null || quote.InstanceId != instance.Id)
                 throw new AutoDlException("请重新核对并确认要开机的实例。");
             StartupQuote latest = await GetInstanceStartupQuoteAsync(subAccount, token, instance, cancellation, quote.WithoutGpu).ConfigureAwait(false);
             if (quote.RequiredCards != latest.RequiredCards || !String.Equals(quote.Gpu, latest.Gpu, StringComparison.OrdinalIgnoreCase))
                 throw new AutoDlException("实例配置已变更，请重新确认开机。");
-            RequireConfirmedQuote(latest.HourlyTotal, quote.HourlyTotal);
+            if (!String.IsNullOrEmpty(quote.MachineId)
+                && (String.IsNullOrEmpty(latest.MachineId) || latest.MachineId != quote.MachineId))
+                throw StartupMachineChanged();
+            RequireConfirmedQuote(latest.HourlyTotal, quote.HourlyTotal, requireSamePrice);
             string path = AccountPath(subAccount, "/instance/power_on");
             if (quote.WithoutGpu)
                 await SubmitBillingAsync(path, token, new { instance_uuid = instance.Id, payload = "non_gpu" }, cancellation).ConfigureAwait(false);
@@ -228,26 +255,63 @@ namespace AutoDLWatch
             {
                 return await CallAsync(path, token, payload, cancellation, requireData: false).ConfigureAwait(false);
             }
+            catch (OperationCanceledException)
+            {
+                if (!IsInstanceStartupPath(path))
+                    throw;
+                throw new AutoDlException("提交请求已中断，结果尚未确认。请先在官网核对实例状态，再决定是否重试。",
+                    submissionUncertain: true);
+            }
             catch (AutoDlException error)
             {
-                if (error.AuthorizationFailed)
+                if (error.AuthorizationFailed || error.Limited)
                     throw;
                 switch (error.Code)
                 {
                     case "MachineGpuNumUpdateFailed":
-                        throw new AutoDlException("这台主机的余量刚刚发生变化，请刷新后重新选择。");
+                        throw new AutoDlException("这台主机的余量刚刚发生变化，请刷新后重新选择。", code: error.Code);
                     case "TORecharge":
-                        throw new AutoDlException("AutoDL 余额不足，请在官网核对账户余额。");
+                        throw new AutoDlException("AutoDL 余额不足，请在官网核对账户余额。", code: error.Code);
                     case "TORealName":
-                        throw new AutoDlException("AutoDL 要求先完成实名认证，请打开官网处理。");
+                        throw new AutoDlException("AutoDL 要求先完成实名认证，请打开官网处理。", code: error.Code);
                     case "WrongStartMode":
-                        throw new AutoDlException("AutoDL 拒绝了所选开机模式，请在官网核对实例状态和当前无卡实例。");
+                        throw new AutoDlException("AutoDL 拒绝了所选开机模式，请在官网核对实例状态和当前无卡实例。", code: error.Code);
                     case "OrderUnpaidMoreThanThree":
-                        throw new AutoDlException("AutoDL 拒绝了新订单，请先在官网处理未支付订单。");
+                        throw new AutoDlException("AutoDL 拒绝了新订单，请先在官网处理未支付订单。", code: error.Code);
                 }
+                if (!IsInstanceStartupPath(path))
+                    throw new AutoDlException("未收到 AutoDL 的明确提交结果。请先在官网核对实例状态，再决定是否重试。",
+                        limited: error.Limited, retryAfterSeconds: error.RetryAfterSeconds);
                 throw new AutoDlException("未收到 AutoDL 的明确提交结果。请先在官网核对实例状态，再决定是否重试。",
-                    limited: error.Limited, retryAfterSeconds: error.RetryAfterSeconds);
+                    limited: error.Limited, retryAfterSeconds: error.RetryAfterSeconds, code: error.Code,
+                    submissionUncertain: true);
             }
+        }
+
+        private static bool IsInstanceStartupPath(string path)
+        {
+            return path != null && path.EndsWith("/instance/power_on", StringComparison.Ordinal);
+        }
+
+        private static void EnsureNoGpuStartupSlotAvailable(ExistingInstance[] instances, string selectedId)
+        {
+            ExistingInstance occupied = (instances ?? new ExistingInstance[0]).FirstOrDefault(item => item.Id != selectedId
+                && String.Equals(item.StartMode, "non_gpu", StringComparison.OrdinalIgnoreCase)
+                && IsInstanceActive(item.Status));
+            if (occupied != null)
+                throw new AutoDlException("当前账号已有无卡模式实例正在开机、运行或关机过程中（" + occupied.Name
+                    + "），请等待它彻底关机后再试。");
+        }
+
+        private static bool IsInstanceActive(string status)
+        {
+            return new[] { "starting", "running", "stopping", "shutting_down", "shutdowning", "stoping", "powering_off" }
+                .Contains(status ?? "", StringComparer.OrdinalIgnoreCase);
+        }
+
+        private static AutoDlException StartupMachineChanged()
+        {
+            return new AutoDlException("实例所在主机已变化或无法确认原来的主机，请刷新实例列表并重新确认开机。");
         }
 
         private static object PaygPricePayload(string machineId, int cards)
@@ -270,9 +334,9 @@ namespace AutoDLWatch
             return host.Id;
         }
 
-        private static void RequireConfirmedQuote(decimal currentPrice, decimal confirmedPrice)
+        private static void RequireConfirmedQuote(decimal currentPrice, decimal confirmedPrice, bool requireSamePrice = false)
         {
-            if (confirmedPrice <= 0 || currentPrice > confirmedPrice)
+            if (confirmedPrice <= 0 || (requireSamePrice ? currentPrice != confirmedPrice : currentPrice > confirmedPrice))
                 throw new AutoDlException("小时价已变化，请重新查看报价并确认。");
         }
 

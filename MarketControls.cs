@@ -504,15 +504,14 @@ namespace AutoDLWatch
             while (!usedKeys.Add(uniqueKey))
                 uniqueKey = key + "#" + (duplicate++).ToString(CultureInfo.InvariantCulture);
 
-            string displayName = isExisting ? instance.Name : stock.Name;
-            var parts = new List<string>();
+            var parts = new List<string>
+            {
+                Available(stock.Gpu),
+                Available(stock.Region),
+                String.IsNullOrWhiteSpace(stock.Name) ? "主机编号未知" : stock.Name.Trim()
+            };
             if (isExisting)
-                parts.Add("已有实例");
-            parts.Add(Available(stock.Region));
-            parts.Add(Available(stock.Gpu));
-            if (isExisting)
-                parts.Add(String.IsNullOrWhiteSpace(stock.Name) ? "主机编号未知" : stock.Name.Trim());
-            parts.Add(Available(displayName));
+                parts.Add(Available(instance.Name));
             parts.Add("空闲 " + stock.IdleCards.ToString(CultureInfo.CurrentCulture) + " 张");
             decimal? price = isExisting ? stock.InstanceHourlyTotal : stock.ListedHourlyPerCard;
             if (price.HasValue)

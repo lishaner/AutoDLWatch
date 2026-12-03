@@ -12,8 +12,11 @@ using System.Windows.Forms;
 
 namespace AutoDLWatch
 {
-    internal sealed class MainForm : Form
+    internal sealed class MainForm : Form, IMessageFilter
     {
+        private const int WmLeftButtonDown = 0x0201;
+        private const int WmRightButtonDown = 0x0204;
+        private const int WmMiddleButtonDown = 0x0207;
         private static readonly Color Ink = Color.FromArgb(22, 37, 50);
         private static readonly Color Muted = Color.FromArgb(76, 94, 109);
         private static readonly Color Accent = Color.FromArgb(12, 102, 104);
@@ -37,7 +40,7 @@ namespace AutoDLWatch
         private readonly TabPage ownedTab = new TabPage("已有实例") { UseVisualStyleBackColor = true };
         private readonly ListView ownedInstances = new ListView
         {
-            Name = "ownedInstances", View = View.Details, FullRowSelect = true, MultiSelect = false,
+            Name = "ownedInstances", View = View.Details, FullRowSelect = true, MultiSelect = true,
             HideSelection = false, ShowItemToolTips = true, HeaderStyle = ColumnHeaderStyle.Nonclickable
         };
         private readonly Label ownedHint = MessageLabel();
@@ -132,7 +135,12 @@ namespace AutoDLWatch
             regionDebounce.Tick += async (sender, args) => await RefreshRegionGpuChoicesAsync();
             region.SelectionChanged += (sender, args) => RequestRegionModelRefresh();
             stockTree.AfterSelect += (sender, args) => UpdateBillingButtons();
-            queryTabs.SelectedIndexChanged += (sender, args) => UpdateBillingButtons();
+            queryTabs.SelectedIndexChanged += (sender, args) =>
+            {
+                if (queryTabs.SelectedTab != ownedTab)
+                    ClearStartupSelection();
+                UpdateBillingButtons();
+            };
             marketEnabled.CheckedChanged += async (sender, args) =>
             {
                 SetRow(marketResult, marketEnabled.Checked ? "待查询" : "未启用");
@@ -149,6 +157,12 @@ namespace AutoDLWatch
             };
             existing.SelectionChanged += (sender, args) => UpdateExistingReminderDefault();
             ownedInstances.SelectedIndexChanged += (sender, args) => UpdateBillingButtons();
+            ownedInstances.MouseDown += (sender, args) =>
+            {
+                if (ownedInstances.HitTest(args.Location).Item == null)
+                    ClearStartupSelection();
+            };
+            noGpuStartup.CheckedChanged += (sender, args) => UpdateBillingButtons();
             token.TextChanged += (sender, args) => AccountChanged();
             subAccount.CheckedChanged += (sender, args) => AccountChanged();
             remember.CheckedChanged += (sender, args) =>
@@ -163,6 +177,7 @@ namespace AutoDLWatch
             };
             SetStatus(tokenWarning ?? "待启动。最小化后继续监控。", tokenWarning != null);
             UpdateControls();
+            Application.AddMessageFilter(this);
         }
 
         private void BuildLayout()
@@ -174,7 +189,14 @@ namespace AutoDLWatch
             var marketDataTab = new TabPage("市场数据") { Name = "marketDataTab", BackColor = BackColor };
             marketDataTab.Controls.Add(marketDataPage);
             pages.TabPages.AddRange(new[] { monitoringTab, marketDataTab });
-            pages.SelectedIndexChanged += (sender, args) => AcceptButton = pages.SelectedTab == monitoringTab ? start : null;
+            pages.SelectedIndexChanged += (sender, args) =>
+            {
+                bool viewingMonitor = pages.SelectedTab == monitoringTab;
+                AcceptButton = viewingMonitor ? start : null;
+                if (!viewingMonitor)
+                    ClearStartupSelection();
+                UpdateBillingButtons();
+            };
             Controls.Add(pages);
 
             var viewport = new Panel { Name = "monitorViewport", Dock = DockStyle.Fill, AutoScroll = true };
@@ -466,7 +488,7 @@ namespace AutoDLWatch
                 }
                 if (enableMonitoring)
                     existingEnabled.Checked = true;
-                SetAccountStatus("已读取 " + list.Length + " 个实例。在上方勾选监控目标，在下方选择开机实例。");
+                SetAccountStatus("已读取 " + list.Length + " 个实例。下方选择开机目标，按住 Ctrl 可选多台。");
             });
         }
 
@@ -474,14 +496,9 @@ namespace AutoDLWatch
         {
             ExistingInstance[] list = await api.GetInstancesAsync(useSubAccount, authorization, cancellation);
             cancellation.ThrowIfCancellationRequested();
-            var startup = SelectedStartupInstance();
-            string startupId = startup == null ? null : startup.Id;
             string[] monitoredIds = existing.Selected;
             if (existingInstances.Length == 0 && list.Length == 1)
-            {
                 monitoredIds = new[] { list[0].Id };
-                startupId = list[0].Id;
-            }
             var labels = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var group in list.GroupBy(item => item.ToString(), StringComparer.OrdinalIgnoreCase))
             {
@@ -505,7 +522,6 @@ namespace AutoDLWatch
                     row.SubItems.Add(item.Location.Length == 0 ? "—" : item.Location);
                     row.SubItems.Add(InstanceStatus(item.Status));
                     ownedInstances.Items.Add(row);
-                    row.Selected = item.Id == startupId;
                 }
                 ownedInstances.Visible = list.Length > 0;
                 ownedHint.Text = "当前账号没有普通容器实例。";
@@ -533,9 +549,29 @@ namespace AutoDLWatch
                 SetNumber(existingCards, existingDefaultCards);
         }
 
-        private ExistingInstance SelectedStartupInstance()
+        private ExistingInstance[] SelectedStartupInstances()
         {
-            return ownedInstances.SelectedItems.Count == 0 ? null : ownedInstances.SelectedItems[0].Tag as ExistingInstance;
+            if (queryTabs.SelectedTab != ownedTab || !ownedInstances.Visible)
+                return new ExistingInstance[0];
+            return ownedInstances.SelectedItems.Cast<ListViewItem>()
+                .Select(row => (ExistingInstance)row.Tag).ToArray();
+        }
+
+        private void ClearStartupSelection()
+        {
+            ownedInstances.SelectedIndices.Clear();
+        }
+
+        bool IMessageFilter.PreFilterMessage(ref Message message)
+        {
+            if (message.Msg == WmLeftButtonDown || message.Msg == WmRightButtonDown || message.Msg == WmMiddleButtonDown)
+            {
+                var target = Control.FromChildHandle(message.HWnd);
+                if (target != null && target.FindForm() == this &&
+                    target != ownedInstances && target != startExisting && target != noGpuStartup)
+                    ClearStartupSelection();
+            }
+            return false;
         }
 
         private static string OwnedHourlyRate(decimal? rate)
@@ -780,27 +816,110 @@ namespace AutoDLWatch
 
         private Task OpenExistingStartupAsync()
         {
-            var instance = SelectedStartupInstance();
-            if (instance == null)
-                return Task.FromResult(false);
+            ExistingInstance[] selected = SelectedStartupInstances();
             bool withoutGpu = noGpuStartup.Checked;
+            if (selected.Length == 0 || (withoutGpu && selected.Length != 1))
+                return Task.FromResult(false);
+
+            return RunAccountActionAsync((authorization, useSubAccount, cancellation) => selected.Length == 1
+                ? StartOneInstanceAsync(selected[0], withoutGpu, authorization, useSubAccount, cancellation)
+                : StartInstanceBatchAsync(selected, authorization, useSubAccount, cancellation));
+        }
+
+        private async Task StartOneInstanceAsync(ExistingInstance instance, bool withoutGpu, string authorization,
+            bool useSubAccount, CancellationToken cancellation)
+        {
             string mode = withoutGpu ? "无卡开机" : "开机";
-            return RunAccountActionAsync(async (authorization, useSubAccount, cancellation) =>
+            SetAccountStatus(withoutGpu ? "正在核对无卡开机条件…" : "正在核对实例状态、卡数和报价…");
+            StartupQuote quote = await api.GetInstanceStartupQuoteAsync(useSubAccount, authorization, instance, cancellation, withoutGpu);
+            cancellation.ThrowIfCancellationRequested();
+            if (!BillingDialogs.ConfirmInstanceStartup(this, quote))
             {
-                SetAccountStatus(withoutGpu ? "正在核对无卡开机条件…" : "正在核对实例状态、卡数和报价…");
-                StartupQuote quote = await api.GetInstanceStartupQuoteAsync(useSubAccount, authorization, instance, cancellation, withoutGpu);
+                SetAccountStatus("已取消" + mode + "。");
+                return;
+            }
+
+            ClearStartupSelection();
+            SetAccountStatus("正在向 AutoDL 提交" + mode + "请求…");
+            await api.SubmitInstanceStartupAsync(useSubAccount, authorization, instance, quote, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            SetAccountStatus("已提交「" + quote.InstanceName + "」的" + mode + "请求，可在 AutoDL 实例页查看进度。");
+        }
+
+        private async Task StartInstanceBatchAsync(ExistingInstance[] instances, string authorization,
+            bool useSubAccount, CancellationToken cancellation)
+        {
+            var quotes = new StartupQuote[instances.Length];
+            var outcomes = new string[instances.Length];
+            for (int i = 0; i < instances.Length; i++)
+            {
                 cancellation.ThrowIfCancellationRequested();
-                if (!BillingDialogs.ConfirmInstanceStartup(this, quote))
+                SetAccountStatus("正在核对实例 " + (i + 1) + " / " + instances.Length + " 的状态和报价…");
+                try
                 {
-                    SetAccountStatus("已取消" + mode + "。");
-                    return;
+                    quotes[i] = await api.GetInstanceStartupQuoteAsync(useSubAccount, authorization, instances[i], cancellation);
+                }
+                catch (AutoDlException error)
+                {
+                    if (StopsStartupBatch(error))
+                        throw;
+                    outcomes[i] = StartupOutcome(instances[i], "未提交 · " + error.Message);
+                }
+            }
+
+            cancellation.ThrowIfCancellationRequested();
+            StartupQuote[] eligible = quotes.Where(quote => quote != null).ToArray();
+            if (eligible.Length > 0 && !BillingDialogs.ConfirmBatchInstanceStartup(this, eligible, outcomes.Where(outcome => outcome != null).ToArray()))
+            {
+                SetAccountStatus("已取消批量开机。");
+                return;
+            }
+
+            ClearStartupSelection();
+            int submitted = 0;
+            bool stop = false;
+            for (int i = 0; i < instances.Length; i++)
+            {
+                StartupQuote quote = quotes[i];
+                if (quote == null)
+                    continue;
+                if (stop)
+                {
+                    outcomes[i] = StartupOutcome(instances[i], "未提交 · 本次批量开机已停止");
+                    continue;
                 }
 
-                SetAccountStatus("正在向 AutoDL 提交" + mode + "请求…");
-                await api.SubmitInstanceStartupAsync(useSubAccount, authorization, instance, quote, cancellation);
                 cancellation.ThrowIfCancellationRequested();
-                SetAccountStatus("已提交「" + quote.InstanceName + "」的" + mode + "请求，可在 AutoDL 实例页查看进度。");
-            });
+                SetAccountStatus("正在提交「" + quote.InstanceName + "」的开机请求…");
+                try
+                {
+                    await api.SubmitInstanceStartupAsync(useSubAccount, authorization, instances[i], quote, cancellation, requireSamePrice: true);
+                    submitted++;
+                    outcomes[i] = StartupOutcome(instances[i], "已提交");
+                }
+                catch (AutoDlException error)
+                {
+                    string status = error.SubmissionUncertain ? "结果待核对 · " : "未提交 · ";
+                    outcomes[i] = StartupOutcome(instances[i], status + error.Message);
+                    stop = StopsStartupBatch(error);
+                }
+            }
+
+            cancellation.ThrowIfCancellationRequested();
+            SetAccountStatus("已提交 " + submitted + " / " + instances.Length + " 个实例的开机请求。", submitted < instances.Length);
+            BillingDialogs.ShowInstanceStartupResults(this, outcomes, submitted, instances.Length);
+        }
+
+        private static bool StopsStartupBatch(AutoDlException error)
+        {
+            return error.AuthorizationFailed || error.Limited || error.RetryAfterSeconds.HasValue || error.SubmissionUncertain
+                || error.Code == "TORecharge" || error.Code == "TORealName" || error.Code == "OrderUnpaidMoreThanThree";
+        }
+
+        private static string StartupOutcome(ExistingInstance instance, string message)
+        {
+            string label = instance.Name == instance.Id ? instance.Name : instance.Name + "（" + instance.Id + "）";
+            return label + " · " + message;
         }
 
         private async Task RunAccountActionAsync(Func<string, bool, CancellationToken, Task> action)
@@ -932,8 +1051,11 @@ namespace AutoDLWatch
             bool viewingStock = queryTabs.SelectedTab == stockTab;
             rentAndStart.Visible = viewingStock;
             rentAndStart.Enabled = ready && viewingStock && host != null && host.Id.Length > 0;
-            startExisting.Enabled = ready && SelectedStartupInstance() != null;
-            noGpuStartup.Enabled = startExisting.Enabled;
+            int selectedCount = queryTabs.SelectedTab == ownedTab && ownedInstances.Visible ? ownedInstances.SelectedIndices.Count : 0;
+            bool needsSingle = noGpuStartup.Checked && selectedCount > 1;
+            startExisting.Text = needsSingle ? "请选择一台" : "开机…";
+            startExisting.Enabled = ready && selectedCount > 0 && !needsSingle;
+            noGpuStartup.Enabled = ready && selectedCount > 0;
         }
 
         private bool SaveRememberedToken(string authorization)
@@ -984,6 +1106,13 @@ namespace AutoDLWatch
                 taskbarAlert.Clear();
         }
 
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            if (!exiting && accountOperation == null)
+                ClearStartupSelection();
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             base.OnFormClosing(e);
@@ -1019,6 +1148,7 @@ namespace AutoDLWatch
         {
             if (disposing)
             {
+                Application.RemoveMessageFilter(this);
                 StopRegionModelRefresh();
                 regionDebounce.Dispose();
                 if (taskbarAlert != null)

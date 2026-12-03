@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Globalization;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace AutoDLWatch
@@ -69,6 +70,7 @@ namespace AutoDLWatch
                 if (!String.IsNullOrWhiteSpace(quote.InstanceId) &&
                     !String.Equals(quote.InstanceName, quote.InstanceId, StringComparison.Ordinal))
                     layout.AddDetail(details, "实例 ID", quote.InstanceId);
+                layout.AddDetail(details, "主机号", Display(quote.MachineName, "未知主机号"));
                 if (!quote.WithoutGpu)
                 {
                     layout.AddDetail(details, "GPU 与卡数", String.Format(CultureInfo.CurrentCulture,
@@ -83,6 +85,63 @@ namespace AutoDLWatch
                     layout.DialogResult = DialogResult.OK;
                 };
                 return layout.Show(owner) == DialogResult.OK;
+            }
+        }
+
+        internal static bool ConfirmBatchInstanceStartup(Form owner, StartupQuote[] quotes, string[] skipped)
+        {
+            if (quotes == null || quotes.Length == 0 || quotes.Any(quote => quote == null || quote.WithoutGpu))
+                return false;
+
+            using (DialogLayout layout = new DialogLayout(owner, "确认批量开机", "确认批量开机"))
+            {
+                layout.AddHeading(String.Format(CultureInfo.CurrentCulture,
+                    "将为 {0} 台已有实例提交 GPU 开机请求。", quotes.Length));
+
+                TableLayoutPanel total = layout.CreateDetailsTable();
+                layout.AddDetail(total, "合计小时价", FormatRate(quotes.Sum(quote => quote.HourlyTotal)), emphasize: true);
+                layout.AddControl(total);
+                foreach (StartupQuote quote in quotes)
+                {
+                    layout.AddHeading(Display(quote.InstanceName, quote.InstanceId));
+                    TableLayoutPanel details = layout.CreateDetailsTable();
+                    if (!String.IsNullOrWhiteSpace(quote.InstanceId) &&
+                        !String.Equals(quote.InstanceName, quote.InstanceId, StringComparison.Ordinal))
+                        layout.AddDetail(details, "实例 ID", quote.InstanceId);
+                    layout.AddDetail(details, "主机号", Display(quote.MachineName, "未知主机号"));
+                    layout.AddDetail(details, "GPU 与卡数", String.Format(CultureInfo.CurrentCulture,
+                        "{0} × {1} 张", Display(quote.Gpu, "未知型号"), quote.RequiredCards));
+                    layout.AddDetail(details, "本次小时价", FormatRate(quote.HourlyTotal));
+                    layout.AddControl(details);
+                }
+
+                if (skipped != null && skipped.Length > 0)
+                {
+                    layout.AddHeading("预检跳过 " + skipped.Length + " 台");
+                    foreach (string reason in skipped)
+                        layout.AddNote(reason);
+                }
+
+                layout.AddNote("请核对每台实例及小时价。费用以 AutoDL 账单为准。");
+                layout.ConfirmButton.Click += delegate
+                {
+                    layout.DialogResult = DialogResult.OK;
+                };
+                return layout.Show(owner) == DialogResult.OK;
+            }
+        }
+
+        internal static void ShowInstanceStartupResults(Form owner, string[] results, int submitted, int total)
+        {
+            using (DialogLayout layout = new DialogLayout(owner, "开机结果", "关闭", closeOnly: true))
+            {
+                layout.AddHeading(String.Format(CultureInfo.CurrentCulture,
+                    "已提交 {0} / {1} 台实例的开机请求", submitted, total));
+                foreach (string result in results)
+                    layout.AddNote(result);
+                layout.AddNote("提交后的开机进度可在 AutoDL 实例页查看。");
+
+                layout.Show(owner);
             }
         }
 
@@ -110,7 +169,7 @@ namespace AutoDLWatch
             private readonly int maximumHeight;
             private readonly int fixedHeight;
 
-            internal DialogLayout(Form owner, string title, string confirmText)
+            internal DialogLayout(Form owner, string title, string confirmText, bool closeOnly = false)
             {
                 dpi = GetDpi(owner);
                 Rectangle workArea = GetWorkingArea(owner);
@@ -187,14 +246,21 @@ namespace AutoDLWatch
                 ConfirmButton.Margin = new Padding(Scale(8), 0, 0, 0);
                 CancelButton.Margin = new Padding(Scale(8), 0, 0, 0);
                 footer.Controls.Add(ConfirmButton);
-                footer.Controls.Add(CancelButton);
+                if (closeOnly)
+                {
+                    ConfirmButton.DialogResult = DialogResult.OK;
+                }
+                else
+                {
+                    footer.Controls.Add(CancelButton);
+                }
 
                 root.Controls.Add(contentPanel, 0, 0);
                 root.Controls.Add(footer, 0, 1);
                 form.Controls.Add(root);
-                form.AcceptButton = CancelButton;
-                form.CancelButton = CancelButton;
-                form.Shown += delegate { CancelButton.Focus(); };
+                form.AcceptButton = closeOnly ? ConfirmButton : CancelButton;
+                form.CancelButton = closeOnly ? ConfirmButton : CancelButton;
+                form.Shown += delegate { (closeOnly ? ConfirmButton : CancelButton).Focus(); };
                 imageToolTip = new ToolTip { ShowAlways = true, AutoPopDelay = 12000 };
             }
 

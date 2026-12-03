@@ -35,7 +35,7 @@ namespace AutoDLWatch
     internal sealed class ExistingInstance
     {
         internal ExistingInstance(string id, string name, string gpu, string location, int cards, string chargeType = "", string status = "",
-            decimal? hourlyRate = null, string machineId = "", string machineAlias = "")
+            decimal? hourlyRate = null, string machineId = "", string machineAlias = "", string startMode = "")
         {
             Id = id;
             Name = name.Length == 0 ? id : name;
@@ -45,8 +45,9 @@ namespace AutoDLWatch
             ChargeType = chargeType;
             Status = status;
             HourlyRate = hourlyRate;
-            MachineId = machineId;
-            MachineAlias = machineAlias;
+            MachineId = machineId ?? "";
+            MachineAlias = machineAlias ?? "";
+            StartMode = startMode ?? "";
         }
 
         internal string Id { get; private set; }
@@ -59,6 +60,7 @@ namespace AutoDLWatch
         internal decimal? HourlyRate { get; private set; }
         internal string MachineId { get; private set; }
         internal string MachineAlias { get; private set; }
+        internal string StartMode { get; private set; }
 
         public override string ToString()
         {
@@ -83,7 +85,7 @@ namespace AutoDLWatch
     internal sealed class AutoDlException : Exception
     {
         internal AutoDlException(string message, bool authorizationFailed = false, bool limited = false, int? retryAfterSeconds = null,
-            string code = null, bool dataFormatError = false)
+            string code = null, bool dataFormatError = false, bool submissionUncertain = false)
             : base(message)
         {
             AuthorizationFailed = authorizationFailed;
@@ -91,6 +93,7 @@ namespace AutoDLWatch
             RetryAfterSeconds = retryAfterSeconds;
             Code = code;
             DataFormatError = dataFormatError;
+            SubmissionUncertain = submissionUncertain;
         }
 
         internal bool AuthorizationFailed { get; private set; }
@@ -98,6 +101,7 @@ namespace AutoDLWatch
         internal int? RetryAfterSeconds { get; private set; }
         internal string Code { get; private set; }
         internal bool DataFormatError { get; private set; }
+        internal bool SubmissionUncertain { get; private set; }
     }
 
     internal sealed partial class AutoDlClient : IDisposable
@@ -303,7 +307,7 @@ namespace AutoDLWatch
                     instances.Add(new ExistingInstance(id, Text(row, "name"),
                         FirstText(row, "snapshot_gpu_alias_name", "user_define_gpu_name"), location, cards,
                         chargeType, Text(row, "status"), chargeType == "payg" ? YuanPrice(row, "payg_price") : null,
-                        Text(row, "machine_id").Trim(), machineAlias));
+                        Text(row, "machine_id").Trim(), machineAlias, Text(row, "start_mode").Trim()));
                 }
                 if (index >= Number(page, "max_page").GetValueOrDefault(index))
                     return instances.ToArray();
@@ -356,19 +360,9 @@ namespace AutoDLWatch
                     }
                 }
             }
-            string machineId = FirstText(machine, "machine_id", "machine_uuid").Trim();
-            if (machineId.Length == 0)
-                machineId = Text(detail, "machine_id").Trim();
-            if (machineId.Length == 0)
-                machineId = FirstText(machine, "id", "uuid").Trim();
-
-            string machineName = Text(machine, "machine_alias").Trim();
-            if (machineName.Length == 0)
-                machineName = Text(detail, "machine_alias").Trim();
-            if (machineName.Length == 0 && machineId.Length > 0 && machineId == instance.MachineId)
-                machineName = instance.MachineAlias;
-            if (machineName.Length == 0)
-                machineName = FirstText(machine, "machine_name", "name");
+            string machineId;
+            string machineName;
+            ResolveInstanceMachineIdentity(detail, instance, out machineId, out machineName);
 
             var host = new HostStock(machineId, machineName, gpu,
                 FirstText(machine, "region_name"), idle.Value, NonNegativeNumber(machine, "gpu_number"),
@@ -376,6 +370,28 @@ namespace AutoDLWatch
                 LongNumber(machine, "mem_per_gpu"), gpuMemory,
                 instanceHourlyTotal: price);
             return new Availability(idle, remark, host);
+        }
+
+        private static void ResolveInstanceMachineIdentity(IDictionary<string, object> detail, ExistingInstance instance,
+            out string machineId, out string machineName)
+        {
+            object machineData;
+            var machine = detail != null && detail.TryGetValue("machine", out machineData)
+                ? machineData as IDictionary<string, object> : null;
+            machineId = machine == null ? "" : FirstText(machine, "machine_id", "machine_uuid").Trim();
+            if (machineId.Length == 0)
+                machineId = detail == null ? "" : Text(detail, "machine_id").Trim();
+            if (machineId.Length == 0 && machine != null)
+                machineId = FirstText(machine, "id", "uuid").Trim();
+
+            machineName = machine == null ? "" : Text(machine, "machine_alias").Trim();
+            if (machineName.Length == 0 && detail != null)
+                machineName = Text(detail, "machine_alias").Trim();
+            if (machineName.Length == 0 && machineId.Length > 0 && instance != null
+                && machineId == instance.MachineId)
+                machineName = instance.MachineAlias;
+            if (machineName.Length == 0 && machine != null)
+                machineName = FirstText(machine, "machine_name", "name").Trim();
         }
 
         internal async Task<ExistingInstanceCheck[]> CheckInstancesAsync(bool subAccount, string token,
@@ -558,7 +574,8 @@ namespace AutoDLWatch
                         if (status == 429)
                             throw new AutoDlException("AutoDL 暂时限制查询频率。", limited: true, retryAfterSeconds: retryAfter ?? 30);
                         if (!response.IsSuccessStatusCode)
-                            throw new AutoDlException("AutoDL 请求失败（HTTP " + status + "）。", retryAfterSeconds: retryAfter);
+                            throw new AutoDlException("AutoDL 请求失败（HTTP " + status + "）。", retryAfterSeconds: retryAfter,
+                                code: "HTTP_" + status);
 
                         string content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                         var result = Map(json.DeserializeObject(content));
