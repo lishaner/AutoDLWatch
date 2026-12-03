@@ -339,6 +339,7 @@ namespace AutoDLWatch
             regions = availableRegions;
             modelCatalog = models;
             marketDataPage.SetRegions(availableRegions);
+            marketDataPage.SetModels(models);
             string[] names = regions.Select(item => item.Name).ToArray();
             region.SetChoices(names, selectedAreas);
             gpu.SetChoices(models, selectedGpus);

@@ -25,11 +25,18 @@ namespace AutoDLWatch
         private const int MarketDataPageSize = 90;
 
         internal async Task<MarketDataRow[]> GetMarketDataAsync(bool subAccount, string token, RegionGroup[] regions,
-            IProgress<int> progress, CancellationToken cancellation)
+            IProgress<int> progress, CancellationToken cancellation, string[] gpus = null)
         {
             string[] signs = RegionSigns(regions);
             if (signs.Length == 0)
                 throw new AutoDlException("没有可查询的地区，请先选择至少一个地区。");
+
+            string[] selectedGpus = (gpus ?? new string[0])
+                .Where(gpu => !String.IsNullOrWhiteSpace(gpu))
+                .Select(gpu => gpu.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            var selectedGpuNames = new HashSet<string>(selectedGpus, StringComparer.OrdinalIgnoreCase);
 
             if (progress != null)
                 progress.Report(0);
@@ -41,7 +48,7 @@ namespace AutoDLWatch
             for (int pageNumber = 1; ; pageNumber++)
             {
                 cancellation.ThrowIfCancellationRequested();
-                IDictionary<string, object> page = await QueryMachinesAsync(subAccount, token, new string[0], signs,
+                IDictionary<string, object> page = await QueryMachinesAsync(subAccount, token, selectedGpus, signs,
                     0, pageNumber, cancellation).ConfigureAwait(false);
                 cancellation.ThrowIfCancellationRequested();
 
@@ -59,6 +66,9 @@ namespace AutoDLWatch
                         continue;
 
                     string gpu = FirstText(machine, "gpu_name", "gpu_type_name");
+                    if (selectedGpus.Length > 0 && !selectedGpuNames.Contains(gpu))
+                        continue;
+
                     int? idleCards = Number(machine, "gpu_idle_num");
                     var host = CreateHostStock(machine, gpu, regions, idleCards.GetValueOrDefault());
                     var row = new MarketDataRow(host, idleCards);
