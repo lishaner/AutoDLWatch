@@ -65,19 +65,21 @@ namespace AutoDLWatch
     internal sealed class AutoDlException : Exception
     {
         internal AutoDlException(string message, bool authorizationFailed = false, bool limited = false, int? retryAfterSeconds = null,
-            string code = null)
+            string code = null, bool dataFormatError = false)
             : base(message)
         {
             AuthorizationFailed = authorizationFailed;
             Limited = limited;
             RetryAfterSeconds = retryAfterSeconds;
             Code = code;
+            DataFormatError = dataFormatError;
         }
 
         internal bool AuthorizationFailed { get; private set; }
         internal bool Limited { get; private set; }
         internal int? RetryAfterSeconds { get; private set; }
         internal string Code { get; private set; }
+        internal bool DataFormatError { get; private set; }
     }
 
     internal sealed partial class AutoDlClient : IDisposable
@@ -175,91 +177,84 @@ namespace AutoDLWatch
                 .ToArray();
         }
 
-        internal async Task<HostStock[]> CheckMarketAsync(bool subAccount, string token, string[] gpus, RegionGroup[] regions,
+        internal async Task<MarketAvailability> CheckMarketAsync(bool subAccount, string token, string[] gpus, RegionGroup[] regions,
             int cards, CancellationToken cancellation)
         {
-            string[] signs = RegionSigns(regions);
-            if (signs.Length == 0)
+            if (RegionSigns(regions).Length == 0)
                 throw new AutoDlException("没有可查询的市场地区，请刷新型号和地区。");
             gpus = (gpus ?? new string[0]).Where(gpu => !String.IsNullOrWhiteSpace(gpu))
+                .Select(gpu => gpu.Trim())
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             if (gpus.Length == 0)
                 throw new AutoDlException("请至少选择一个 GPU 型号。");
             if (cards < 1)
                 throw new AutoDlException("提醒卡数必须大于 0。");
 
-            object stock = await CallAsync(AccountPath(subAccount, "/machine/region/gpu_type"), token,
-                new { region_sign_list = signs }, cancellation).ConfigureAwait(false);
-            var aggregateIdle = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-            var incompleteAggregate = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var group in Rows(stock))
-            {
-                foreach (var entry in group)
-                {
-                    var counts = entry.Value as IDictionary<string, object>;
-                    int? idle = counts == null ? null : Number(counts, "idle_gpu_num");
-                    if (!idle.HasValue || idle.Value < 0)
-                    {
-                        incompleteAggregate.Add(entry.Key);
-                        continue;
-                    }
-                    long sum;
-                    aggregateIdle.TryGetValue(entry.Key, out sum);
-                    aggregateIdle[entry.Key] = sum + idle.Value;
-                }
-            }
-
-            var candidates = gpus.Where(gpu => !aggregateIdle.ContainsKey(gpu) || incompleteAggregate.Contains(gpu)
-                || aggregateIdle[gpu] >= cards).ToArray();
-            if (candidates.Length == 0)
-                return new HostStock[0];
-
+            // Read the same host details as Market Data, then apply the monitor's rent rules locally.
             var matches = new Dictionary<string, HostStock>(StringComparer.OrdinalIgnoreCase);
+            int unknownStock = 0, statusBlocked = 0, instanceLimit = 0, cardRule = 0;
+            bool readAnyBatch = false;
+            AutoDlException partialError = null;
             const int modelBatchSize = 12;
-            const int pageSize = 90;
-            for (int start = 0; start < candidates.Length; start += modelBatchSize)
+            for (int start = 0; start < gpus.Length; start += modelBatchSize)
             {
                 if (start > 0)
                     await Task.Delay(250, cancellation).ConfigureAwait(false);
-                string[] batch = candidates.Skip(start).Take(modelBatchSize).ToArray();
-                for (int index = 1; ; index++)
+                string[] batch = gpus.Skip(start).Take(modelBatchSize).ToArray();
+                MarketDataRow[] rows;
+                try
                 {
-                    var page = await QueryMachinesAsync(subAccount, token, batch, signs, cards, index, cancellation).ConfigureAwait(false);
-                    foreach (var row in Listing(page))
+                    rows = await GetMarketDataAsync(subAccount, token, regions, null, cancellation, batch, cards,
+                        error => partialError = error).ConfigureAwait(false);
+                }
+                catch (AutoDlException error)
+                {
+                    if (!error.DataFormatError)
+                        throw;
+                    partialError = error;
+                    continue;
+                }
+
+                readAnyBatch = true;
+                foreach (MarketDataRow row in rows)
+                {
+                    if (!row.IdleCards.HasValue)
                     {
-                        string gpu = FirstText(row, "gpu_name", "gpu_type_name");
-                        if (gpu.Length == 0 && batch.Length == 1)
-                            gpu = batch[0];
-                        if (gpu.Length == 0 || !batch.Contains(gpu, StringComparer.OrdinalIgnoreCase))
-                            continue;
-                        int? idle = Number(row, "gpu_idle_num");
-                        if (!idle.HasValue || idle.Value < 0)
-                            throw BadFormat();
-                        if (idle.Value < cards || !CanRent(row, idle.Value, cards, gpu, signs))
-                            continue;
-
-                        HostStock host = CreateHostStock(row, gpu, regions, idle.Value);
-                        string key = host.Id.Length > 0 ? "id:" + host.Id
-                            : "row:" + host.Gpu + "|" + host.Region + "|" + host.Name;
-                        HostStock previous;
-                        if (!matches.TryGetValue(key, out previous) || MetadataScore(host) > MetadataScore(previous))
-                            matches[key] = host;
+                        unknownStock++;
+                        continue;
                     }
+                    if (row.IdleCards.Value < cards)
+                        continue;
 
-                    int maxPage = Number(page, "max_page").GetValueOrDefault(
-                        (int)Math.Ceiling(Math.Max(0, Number(page, "result_total").GetValueOrDefault()) / (double)pageSize));
-                    if (maxPage < 1)
-                        maxPage = index;
-                    if (index >= maxPage)
-                        break;
-
-                    await Task.Delay(250, cancellation).ConfigureAwait(false);
+                    switch (row.Restriction)
+                    {
+                        case RentRestriction.HostStatus: statusBlocked++; break;
+                        case RentRestriction.InstanceLimit: instanceLimit++; break;
+                        case RentRestriction.CardCount: cardRule++; break;
+                        default:
+                            HostStock host = row.Host;
+                            string key = host.Id.Length > 0 ? "id:" + host.Id
+                                : "row:" + host.Gpu + "|" + host.Region + "|" + host.Name;
+                            HostStock previous;
+                            if (!matches.TryGetValue(key, out previous) || MetadataScore(host) > MetadataScore(previous))
+                                matches[key] = host;
+                            break;
+                    }
                 }
             }
+            if (!readAnyBatch && partialError != null)
+                throw partialError;
 
-            return matches.Values.OrderBy(host => host.Gpu, StringComparer.OrdinalIgnoreCase)
+            var restrictions = new List<string>();
+            if (statusBlocked > 0) restrictions.Add("主机状态限制 " + statusBlocked + " 台");
+            if (instanceLimit > 0) restrictions.Add("实例名额已满 " + instanceLimit + " 台");
+            if (cardRule > 0) restrictions.Add("起租卡数限制 " + cardRule + " 台");
+            string detail = restrictions.Count > 0 ? "空闲卡数达标但受租用限制（" + String.Join("、", restrictions) + "）"
+                : unknownStock > 0 ? "暂未确认有符合条件的主机" : "暂无符合条件的主机";
+            HostStock[] hosts = matches.Values.OrderBy(host => host.Gpu, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(host => host.Region, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(host => host.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+            return new MarketAvailability(hosts, detail, unknownStock, partialError);
         }
 
         internal async Task<ExistingInstance[]> GetInstancesAsync(bool subAccount, string token, CancellationToken cancellation)
@@ -357,17 +352,25 @@ namespace AutoDLWatch
             if ((sign.Length > 0 && !signs.Contains(sign, StringComparer.OrdinalIgnoreCase))
                 || (model.Length > 0 && !String.Equals(model, gpu, StringComparison.OrdinalIgnoreCase)))
                 return false;
+            return GetRentRestriction(row, idle, cards) == RentRestriction.None;
+        }
+
+        private static RentRestriction GetRentRestriction(IDictionary<string, object> row, int idle, int cards)
+        {
             int? status = Number(row, "on_line");
+            if (status >= 3 && status <= 6)
+                return RentRestriction.HostStatus;
             int? maxInstances = Number(row, "max_instance_num");
             int? boundInstances = Number(row, "binding_instance_num");
-            if ((status >= 3 && status <= 6) || (maxInstances.HasValue && boundInstances >= maxInstances))
-                return false;
+            if (maxInstances.HasValue && boundInstances >= maxInstances)
+                return RentRestriction.InstanceLimit;
 
             string mode = Text(row, "rent_mode");
             int size;
             if (!Int32.TryParse(Regex.Match(mode, @"[0-9]+").Value, out size) || size <= 1 || idle < size)
-                return true;
-            return mode.StartsWith("Base", StringComparison.Ordinal) ? cards >= size : cards % size == 0;
+                return RentRestriction.None;
+            bool allowed = mode.StartsWith("Base", StringComparison.Ordinal) ? cards >= size : cards % size == 0;
+            return allowed ? RentRestriction.None : RentRestriction.CardCount;
         }
 
         private static string[] RegionSigns(RegionGroup[] regions)
@@ -542,7 +545,7 @@ namespace AutoDLWatch
 
         private static AutoDlException BadFormat()
         {
-            return new AutoDlException("AutoDL 返回的数据格式与预期不符。");
+            return new AutoDlException("AutoDL 返回的数据格式与预期不符。", dataFormatError: true);
         }
 
         private static IDictionary<string, object> Map(object data)

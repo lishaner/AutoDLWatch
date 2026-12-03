@@ -8,16 +8,18 @@ namespace AutoDLWatch
 {
     internal sealed class MarketDataRow
     {
-        internal MarketDataRow(HostStock host, int? idleCards)
+        internal MarketDataRow(HostStock host, int? idleCards, RentRestriction restriction = RentRestriction.None)
         {
             if (host == null)
                 throw new ArgumentNullException("host");
             Host = host;
             IdleCards = idleCards;
+            Restriction = restriction;
         }
 
         internal HostStock Host { get; private set; }
         internal int? IdleCards { get; private set; }
+        internal RentRestriction Restriction { get; private set; }
     }
 
     internal sealed partial class AutoDlClient
@@ -25,7 +27,8 @@ namespace AutoDLWatch
         private const int MarketDataPageSize = 90;
 
         internal async Task<MarketDataRow[]> GetMarketDataAsync(bool subAccount, string token, RegionGroup[] regions,
-            IProgress<int> progress, CancellationToken cancellation, string[] gpus = null)
+            IProgress<int> progress, CancellationToken cancellation, string[] gpus = null, int? rentCards = null,
+            Action<AutoDlException> reportPartial = null)
         {
             string[] signs = RegionSigns(regions);
             if (signs.Length == 0)
@@ -48,11 +51,23 @@ namespace AutoDLWatch
             for (int pageNumber = 1; ; pageNumber++)
             {
                 cancellation.ThrowIfCancellationRequested();
-                IDictionary<string, object> page = await QueryMachinesAsync(subAccount, token, selectedGpus, signs,
-                    0, pageNumber, cancellation).ConfigureAwait(false);
-                cancellation.ThrowIfCancellationRequested();
+                IDictionary<string, object> page;
+                IDictionary<string, object>[] machines;
+                try
+                {
+                    page = await QueryMachinesAsync(subAccount, token, selectedGpus, signs,
+                        0, pageNumber, cancellation).ConfigureAwait(false);
+                    cancellation.ThrowIfCancellationRequested();
+                    machines = Listing(page).ToArray();
+                }
+                catch (AutoDlException error)
+                {
+                    if (reportPartial == null || !error.DataFormatError || pageNumber == 1)
+                        throw;
+                    reportPartial(error);
+                    break;
+                }
 
-                IDictionary<string, object>[] machines = Listing(page).ToArray();
                 int? maximumPage = Number(page, "max_page");
                 int? resultTotal = Number(page, "result_total");
                 if (!maximumPage.HasValue && !resultTotal.HasValue && machines.Length >= MarketDataPageSize
@@ -71,7 +86,9 @@ namespace AutoDLWatch
 
                     int? idleCards = Number(machine, "gpu_idle_num");
                     var host = CreateHostStock(machine, gpu, regions, idleCards.GetValueOrDefault());
-                    var row = new MarketDataRow(host, idleCards);
+                    RentRestriction restriction = rentCards.HasValue && idleCards >= rentCards
+                        ? GetRentRestriction(machine, idleCards.Value, rentCards.Value) : RentRestriction.None;
+                    var row = new MarketDataRow(host, idleCards, restriction);
 
                     if (host.Id.Length == 0)
                     {

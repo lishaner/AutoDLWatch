@@ -57,6 +57,30 @@ namespace AutoDLWatch
         internal HostStock Host { get; private set; }
     }
 
+    internal enum RentRestriction
+    {
+        None,
+        HostStatus,
+        InstanceLimit,
+        CardCount
+    }
+
+    internal sealed class MarketAvailability
+    {
+        internal MarketAvailability(HostStock[] hosts, string emptyDetail, int unknownStockCount, AutoDlException partialError)
+        {
+            Hosts = hosts;
+            EmptyDetail = emptyDetail;
+            UnknownStockCount = unknownStockCount;
+            PartialError = partialError;
+        }
+
+        internal HostStock[] Hosts { get; private set; }
+        internal string EmptyDetail { get; private set; }
+        internal int UnknownStockCount { get; private set; }
+        internal AutoDlException PartialError { get; private set; }
+    }
+
     internal static class PollBackoff
     {
         internal const int DefaultSeconds = 8;

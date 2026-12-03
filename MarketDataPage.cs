@@ -15,7 +15,7 @@ namespace AutoDLWatch
         private static readonly Color Accent = Color.FromArgb(12, 102, 104);
         private static readonly Color Muted = Color.FromArgb(76, 94, 109);
         private static readonly Color Warning = Color.FromArgb(139, 69, 22);
-        private const string MarketHint = "查询当前账号可见的按量主机，平台未返回的字段留空。";
+        private const string MarketHint = "空闲卡取自平台库存，租用还受主机状态、实例名额和起租卡数限制。";
 
         private readonly AutoDlClient api;
         private readonly Func<string> readToken;

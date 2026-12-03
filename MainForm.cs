@@ -585,7 +585,7 @@ namespace AutoDLWatch
                 var current = watchExisting ? existing.SelectedItem as ExistingInstance : null;
                 int existingMinimum = (int)existingCards.Value;
                 SetStatus("正在查询 AutoDL…");
-                HostStock[] marketStock = new HostStock[0];
+                MarketAvailability marketStock = null;
                 Availability existingStock = null;
                 AutoDlException marketError = null;
                 AutoDlException existingError = null;
@@ -594,6 +594,7 @@ namespace AutoDLWatch
                     try
                     {
                         marketStock = await api.CheckMarketAsync(useSubAccount, authorization, models, selectedRegions, marketMinimum, cancellation);
+                        marketError = marketStock.PartialError;
                     }
                     catch (AutoDlException error)
                     {
@@ -651,20 +652,28 @@ namespace AutoDLWatch
             }
         }
 
-        private void ShowRound(bool watchMarket, HostStock[] marketStock, AutoDlException marketError, ExistingInstance current,
+        private void ShowRound(bool watchMarket, MarketAvailability marketStock, AutoDlException marketError, ExistingInstance current,
             int existingMinimum, Availability existingStock, AutoDlException existingError)
         {
             string checkedAt = DateTime.Now.ToString("HH:mm:ss") + "  ";
-            bool marketReady = marketStock.Length > 0;
+            HostStock[] marketHosts = marketStock == null ? new HostStock[0] : marketStock.Hosts;
+            bool marketReady = marketHosts.Length > 0;
             bool existingReady = existingStock != null && existingStock.IdleCards >= existingMinimum;
             string availableMarket = "";
             string availableExisting = "";
             if (watchMarket)
             {
-                string text = marketError != null ? marketError.Message : "暂无符合条件的主机";
+                string text = marketError == null ? "暂无符合条件的主机" : marketError.Message;
                 if (marketReady)
-                    text = availableMarket = DescribeMarket(marketStock);
-                SetRow(marketResult, checkedAt + text, marketReady, marketError != null);
+                    text = availableMarket = DescribeMarket(marketHosts);
+                else if (marketStock != null)
+                    text = marketStock.EmptyDetail;
+                int unknownStock = marketStock == null ? 0 : marketStock.UnknownStockCount;
+                if (unknownStock > 0)
+                    text += " · " + unknownStock + " 台空闲卡数未知";
+                if (marketStock != null && marketError != null)
+                    text += " · 部分型号返回格式异常";
+                SetRow(marketResult, checkedAt + text, marketReady, marketError != null || unknownStock > 0);
             }
             if (current != null)
             {
@@ -686,7 +695,7 @@ namespace AutoDLWatch
             }
 
             HostStock existingHost = existingReady ? existingStock.Host : null;
-            stockTree.ShowStock(marketStock, existingHost, current == null ? "" : current.Name);
+            stockTree.ShowStock(marketHosts, existingHost, current == null ? "" : current.Name);
             stockTree.Visible = marketReady || existingHost != null;
             UpdateBillingButtons();
             latestRoundHasStock = marketReady || existingReady;
