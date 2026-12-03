@@ -62,6 +62,20 @@ namespace AutoDLWatch
         }
     }
 
+    internal sealed class ExistingInstanceCheck
+    {
+        internal ExistingInstanceCheck(ExistingInstance instance, Availability stock, AutoDlException error)
+        {
+            Instance = instance;
+            Stock = stock;
+            Error = error;
+        }
+
+        internal ExistingInstance Instance { get; private set; }
+        internal Availability Stock { get; private set; }
+        internal AutoDlException Error { get; private set; }
+    }
+
     internal sealed class AutoDlException : Exception
     {
         internal AutoDlException(string message, bool authorizationFailed = false, bool limited = false, int? retryAfterSeconds = null,
@@ -343,6 +357,41 @@ namespace AutoDLWatch
                 LongNumber(machine, "mem_per_gpu"), gpuMemory,
                 instanceHourlyTotal: price);
             return new Availability(idle, remark, host);
+        }
+
+        internal async Task<ExistingInstanceCheck[]> CheckInstancesAsync(bool subAccount, string token,
+            ExistingInstance[] instances, CancellationToken cancellation)
+        {
+            ExistingInstance[] selected = instances ?? new ExistingInstance[0];
+            var results = new List<ExistingInstanceCheck>(selected.Length);
+            const int BatchSize = 4;
+
+            for (int offset = 0; offset < selected.Length; offset += BatchSize)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                ExistingInstance[] batch = selected.Skip(offset).Take(BatchSize).ToArray();
+                Task<ExistingInstanceCheck>[] checks = batch.Select(async instance =>
+                {
+                    try
+                    {
+                        Availability stock = await CheckInstanceAsync(subAccount, token, instance, cancellation)
+                            .ConfigureAwait(false);
+                        return new ExistingInstanceCheck(instance, stock, null);
+                    }
+                    catch (AutoDlException error)
+                    {
+                        return new ExistingInstanceCheck(instance, null, error);
+                    }
+                }).ToArray();
+
+                ExistingInstanceCheck[] completed = await Task.WhenAll(checks).ConfigureAwait(false);
+                results.AddRange(completed);
+                if (completed.Any(result => result.Error != null &&
+                    (result.Error.AuthorizationFailed || result.Error.Limited || result.Error.RetryAfterSeconds.HasValue)))
+                    break;
+            }
+
+            return results.ToArray();
         }
 
         private static bool CanRent(IDictionary<string, object> row, int idle, int cards, string gpu, string[] signs)

@@ -41,7 +41,7 @@ namespace AutoDLWatch
             HideSelection = false, ShowItemToolTips = true, HeaderStyle = ColumnHeaderStyle.Nonclickable
         };
         private readonly Label ownedHint = MessageLabel();
-        private readonly ComboBox existing = SelectBox("已有实例");
+        private readonly MultiSelectButton existing;
         private readonly NumericUpDown marketCards = NumberBox(1, 64, "租用卡数");
         private readonly NumericUpDown existingCards = NumberBox(1, 64, "提醒卡数");
         private readonly NumericUpDown seconds = NumberBox(PollBackoff.MinimumSeconds, PollBackoff.MaximumSeconds, "轮询间隔秒数");
@@ -62,12 +62,13 @@ namespace AutoDLWatch
 
         private RegionGroup[] regions = new RegionGroup[0];
         private string[] modelCatalog = new string[0];
+        private ExistingInstance[] existingInstances = new ExistingInstance[0];
+        private int existingDefaultCards = 1;
         private CancellationTokenSource operation;
         private CancellationTokenSource regionLookup;
         private CancellationTokenSource accountOperation;
         private bool needsRegionModels;
         private bool polling;
-        private bool bindingInstances;
         private bool exiting;
         private bool wasMinimized;
         private bool latestRoundHasStock;
@@ -90,11 +91,14 @@ namespace AutoDLWatch
                 layoutDpi = (int)Math.Round(graphics.DpiX);
             gpu = new MultiSelectButton("勾选 GPU 型号", "个型号", null, layoutDpi) { Name = "gpuChoices", AccessibleName = "GPU 型号" };
             region = new MultiSelectButton("勾选地区", "个地区", "全部地区", layoutDpi) { Name = "regionChoices", AccessibleName = "租用地区" };
+            existing = new MultiSelectButton("勾选已有实例", "个实例", "全部实例", layoutDpi, StringComparer.Ordinal)
+                { Name = "existingChoices", AccessibleName = "勾选已有实例" };
             stockTree = new StockTree(layoutDpi) { Name = "matchingHosts", AccessibleName = "符合条件的主机，点主机展开配置" };
             lastMatch.Name = "lastStock";
             modelHint.Name = "modelHint";
             status.Name = "pollStatus";
             accountStatus.Name = "accountStatus";
+            existingResult.Name = "existingStockResult";
 
             token.Text = savedToken;
             remember.Checked = savedToken.Length > 0;
@@ -143,21 +147,8 @@ namespace AutoDLWatch
                 SetRow(existingResult, existingEnabled.Checked ? "待查询" : "未启用");
                 UpdateControls();
             };
-            existing.SelectedIndexChanged += (sender, args) =>
-            {
-                var selected = existing.SelectedItem as ExistingInstance;
-                if (!bindingInstances && selected != null)
-                {
-                    SetNumber(existingCards, selected.Cards);
-                    SyncOwnedSelection();
-                }
-                UpdateBillingButtons();
-            };
-            ownedInstances.ItemSelectionChanged += (sender, args) =>
-            {
-                if (!bindingInstances && args.IsSelected && ownedInstances.Enabled)
-                    existing.SelectedIndex = args.ItemIndex;
-            };
+            existing.SelectionChanged += (sender, args) => UpdateExistingReminderDefault();
+            ownedInstances.SelectedIndexChanged += (sender, args) => UpdateBillingButtons();
             token.TextChanged += (sender, args) => AccountChanged();
             subAccount.CheckedChanged += (sender, args) => AccountChanged();
             remember.CheckedChanged += (sender, args) =>
@@ -223,7 +214,7 @@ namespace AutoDLWatch
 
             StretchField(gpu, 10);
             StretchField(region, 10);
-            SizePicker(existing, 350);
+            StretchField(existing, 11);
             foreach (NumericUpDown number in new[] { marketCards, existingCards, seconds })
             {
                 number.Width = Pixels(60);
@@ -351,12 +342,17 @@ namespace AutoDLWatch
         private void AccountChanged()
         {
             marketDataPage.ResetAccount();
-            existing.Items.Clear();
+            existingInstances = new ExistingInstance[0];
+            existing.SetChoices(null, null);
+            existingDefaultCards = 1;
+            SetNumber(existingCards, existingDefaultCards);
             ownedInstances.Items.Clear();
             ownedInstances.Visible = false;
             ownedHint.Text = "点「读取实例」查看账号里的普通容器。";
             ownedHint.Visible = true;
+            SetRow(existingResult, existingEnabled.Checked ? "待查询" : "未启用");
             RequestRegionModelRefresh();
+            UpdateControls();
         }
 
         private RegionGroup[] SelectedRegions()
@@ -470,57 +466,76 @@ namespace AutoDLWatch
                 }
                 if (enableMonitoring)
                     existingEnabled.Checked = true;
-                SetAccountStatus("已读取 " + list.Length + " 个普通容器实例，可在下方选择。");
+                SetAccountStatus("已读取 " + list.Length + " 个实例。在上方勾选监控目标，在下方选择开机实例。");
             });
         }
 
         private async Task<ExistingInstance[]> LoadInstancesAsync(bool useSubAccount, string authorization, CancellationToken cancellation)
         {
-            var previous = existing.SelectedItem as ExistingInstance;
-            string previousId = previous == null ? null : previous.Id;
-            int previousCards = (int)existingCards.Value;
             ExistingInstance[] list = await api.GetInstancesAsync(useSubAccount, authorization, cancellation);
             cancellation.ThrowIfCancellationRequested();
-            bindingInstances = true;
+            var startup = SelectedStartupInstance();
+            string startupId = startup == null ? null : startup.Id;
+            string[] monitoredIds = existing.Selected;
+            if (existingInstances.Length == 0 && list.Length == 1)
+            {
+                monitoredIds = new[] { list[0].Id };
+                startupId = list[0].Id;
+            }
+            var labels = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var group in list.GroupBy(item => item.ToString(), StringComparer.OrdinalIgnoreCase))
+            {
+                bool duplicate = group.Count() > 1;
+                foreach (ExistingInstance item in group)
+                    labels.Add(item.Id, duplicate ? item.ToString() + "  /  " + item.Id : group.Key);
+            }
+            existingInstances = list;
+            existing.SetChoices(list.Select(item => item.Id), monitoredIds, id => labels[id]);
+            UpdateExistingReminderDefault();
+
             ownedInstances.BeginUpdate();
             try
             {
-                existing.Items.Clear();
-                existing.Items.AddRange(list);
                 ownedInstances.Items.Clear();
                 foreach (ExistingInstance item in list)
                 {
-                    var row = new ListViewItem(item.Name) { ToolTipText = item.ToString() };
+                    var row = new ListViewItem(item.Name) { Tag = item, ToolTipText = labels[item.Id] };
                     row.SubItems.Add(OwnedHourlyRate(item.HourlyRate));
                     row.SubItems.Add(item.Gpu.Length == 0 ? "—" : item.Gpu + " × " + item.Cards);
                     row.SubItems.Add(item.Location.Length == 0 ? "—" : item.Location);
                     row.SubItems.Add(InstanceStatus(item.Status));
                     ownedInstances.Items.Add(row);
+                    row.Selected = item.Id == startupId;
                 }
                 ownedInstances.Visible = list.Length > 0;
                 ownedHint.Text = "当前账号没有普通容器实例。";
                 ownedHint.Visible = list.Length == 0;
-                var selected = list.FirstOrDefault(item => item.Id == previousId);
-                if (selected == null && String.IsNullOrEmpty(previousId) && list.Length == 1)
-                    selected = list[0];
-                existing.SelectedItem = selected;
-                if (selected != null)
-                    SetNumber(existingCards, selected.Id == previousId ? previousCards : selected.Cards);
-                SyncOwnedSelection();
             }
             finally
             {
                 ownedInstances.EndUpdate();
-                bindingInstances = false;
             }
             return list;
         }
 
-        private void SyncOwnedSelection()
+        private ExistingInstance[] SelectedExistingInstances()
         {
-            int index = existing.SelectedIndex;
-            if (index >= 0 && index < ownedInstances.Items.Count)
-                ownedInstances.Items[index].Selected = true;
+            var ids = new HashSet<string>(existing.Selected, StringComparer.Ordinal);
+            return existingInstances.Where(item => ids.Contains(item.Id)).ToArray();
+        }
+
+        private void UpdateExistingReminderDefault()
+        {
+            bool useDefault = existingCards.Value == existingDefaultCards;
+            var selected = SelectedExistingInstances();
+            existingDefaultCards = selected.Length == 1 ? Math.Min(selected[0].Cards, (int)existingCards.Maximum) : 1;
+            if (useDefault)
+                SetNumber(existingCards, existingDefaultCards);
+        }
+
+        private ExistingInstance SelectedStartupInstance()
+        {
+            return ownedInstances.SelectedItems.Count == 0 ? null : ownedInstances.SelectedItems[0].Tag as ExistingInstance;
         }
 
         private static string OwnedHourlyRate(decimal? rate)
@@ -564,12 +579,11 @@ namespace AutoDLWatch
                 }
 
                 bool watchExisting = existingEnabled.Checked;
-                if (watchExisting && !(existing.SelectedItem is ExistingInstance))
-                    throw new AutoDlException("请点击「读取实例」并选择一个已有实例。");
+                if (watchExisting && existing.Selected.Length == 0)
+                    throw new AutoDlException("请点击「读取实例」，再勾选要监控的已有实例。");
 
                 cancellation.ThrowIfCancellationRequested();
-                if (marketEnabled.Checked)
-                    queryTabs.SelectedTab = stockTab;
+                queryTabs.SelectedTab = stockTab;
                 bool tokenSaved = SaveRememberedToken(authorization);
                 await PollAsync(authorization, models, selectedRegions, watchExisting, (int)seconds.Value,
                     (int)marketCards.Value, subAccount.Checked, tokenSaved, cancellation);
@@ -584,13 +598,11 @@ namespace AutoDLWatch
             while (true)
             {
                 cancellation.ThrowIfCancellationRequested();
-                var current = watchExisting ? existing.SelectedItem as ExistingInstance : null;
+                var current = watchExisting ? SelectedExistingInstances() : new ExistingInstance[0];
                 int existingMinimum = (int)existingCards.Value;
                 SetStatus("正在查询 AutoDL…");
                 MarketAvailability marketStock = null;
-                Availability existingStock = null;
                 AutoDlException marketError = null;
-                AutoDlException existingError = null;
                 if (watchMarket)
                 {
                     try
@@ -605,31 +617,23 @@ namespace AutoDLWatch
                 }
 
                 bool haltRound = marketError != null && (marketError.AuthorizationFailed || marketError.Limited || marketError.RetryAfterSeconds.HasValue);
-                if (current != null && !haltRound)
-                {
-                    try
-                    {
-                        existingStock = await api.CheckInstanceAsync(useSubAccount, authorization, current, cancellation);
-                    }
-                    catch (AutoDlException error)
-                    {
-                        existingError = error;
-                    }
-                }
+                ExistingInstanceCheck[] existingChecks = current.Length > 0 && !haltRound
+                    ? await api.CheckInstancesAsync(useSubAccount, authorization, current, cancellation)
+                    : new ExistingInstanceCheck[0];
 
                 cancellation.ThrowIfCancellationRequested();
-                ShowRound(watchMarket, marketStock, marketError, current, existingMinimum, existingStock, existingError);
+                ShowRound(watchMarket, marketStock, marketError, current.Length, existingMinimum, existingChecks);
 
-                if ((marketError != null && marketError.AuthorizationFailed) || (existingError != null && existingError.AuthorizationFailed))
+                var errors = existingChecks.Select(check => check.Error).Concat(new[] { marketError }).Where(error => error != null).ToArray();
+                if (errors.Any(error => error.AuthorizationFailed))
                 {
                     SetStatus("监控已暂停，请重新登录 AutoDL 并更新网页令牌。", true);
                     return;
                 }
 
-                bool incomplete = marketError != null || existingError != null;
+                bool incomplete = errors.Length > 0;
                 failures = incomplete ? Math.Min(failures + 1, 8) : 0;
-                int retryAfter = Math.Max(marketError == null ? 0 : marketError.RetryAfterSeconds.GetValueOrDefault(),
-                    existingError == null ? 0 : existingError.RetryAfterSeconds.GetValueOrDefault());
+                int retryAfter = errors.Select(error => error.RetryAfterSeconds.GetValueOrDefault()).DefaultIfEmpty(0).Max();
                 int wait = PollBackoff.NextSeconds(interval, failures, retryAfter);
                 await WaitForNextRoundAsync(wait, incomplete, tokenSaved, cancellation);
             }
@@ -654,13 +658,13 @@ namespace AutoDLWatch
             }
         }
 
-        private void ShowRound(bool watchMarket, MarketAvailability marketStock, AutoDlException marketError, ExistingInstance current,
-            int existingMinimum, Availability existingStock, AutoDlException existingError)
+        private void ShowRound(bool watchMarket, MarketAvailability marketStock, AutoDlException marketError, int existingCount,
+            int existingMinimum, ExistingInstanceCheck[] existingChecks)
         {
             string checkedAt = DateTime.Now.ToString("HH:mm:ss") + "  ";
             HostStock[] marketHosts = marketStock == null ? new HostStock[0] : marketStock.Hosts;
             bool marketReady = marketHosts.Length > 0;
-            bool existingReady = existingStock != null && existingStock.IdleCards >= existingMinimum;
+            var readyInstances = existingChecks.Where(check => check.Stock != null && check.Stock.IdleCards >= existingMinimum).ToArray();
             string availableMarket = "";
             string availableExisting = "";
             if (watchMarket)
@@ -677,30 +681,25 @@ namespace AutoDLWatch
                     text += " · 部分型号返回格式异常";
                 SetRow(marketResult, checkedAt + text, marketReady, marketError != null || unknownStock > 0);
             }
-            if (current != null)
+            if (existingCount > 0)
             {
-                string text = existingError != null ? existingError.Message : "本轮未查询";
-                if (existingStock != null)
-                {
-                    string cards = existingStock.IdleCards.HasValue ? "空闲 " + existingStock.IdleCards.Value + " 张" : "余量未知";
-                    text = current.Name + " · " + cards + " · " + existingStock.Detail;
-                    if (existingStock.Host != null && existingStock.Host.InstanceHourlyTotal.HasValue)
-                        text += " · " + StockTree.FormatHourlyPrice(existingStock.Host.InstanceHourlyTotal.Value, perCard: false);
-                    if (existingReady)
-                        availableExisting = current.Name + " · " + cards;
-                }
-                SetRow(existingResult, checkedAt + text, existingReady, existingStock == null || !existingStock.IdleCards.HasValue);
+                string text = DescribeExistingRound(existingChecks, readyInstances.Length, existingCount);
+                bool uncertain = existingChecks.Length < existingCount || existingChecks.Any(check => check.Stock == null || !check.Stock.IdleCards.HasValue);
+                SetRow(existingResult, checkedAt + text, readyInstances.Length > 0, uncertain);
+                if (readyInstances.Length == 1)
+                    availableExisting = readyInstances[0].Instance.Name + " · 空闲 " + readyInstances[0].Stock.IdleCards.Value + " 张";
+                else if (readyInstances.Length > 1)
+                    availableExisting = readyInstances.Length + " 个已有实例符合条件";
             }
             else if (existingEnabled.Checked)
             {
                 SetRow(existingResult, "请选择要监控的已有实例。", caution: true);
             }
 
-            HostStock existingHost = existingReady ? existingStock.Host : null;
-            stockTree.ShowStock(marketHosts, existingHost, current == null ? "" : current.Name);
-            stockTree.Visible = marketReady || existingHost != null;
+            stockTree.ShowStock(marketHosts, readyInstances);
+            stockTree.Visible = stockTree.Nodes.Count > 0;
             UpdateBillingButtons();
-            latestRoundHasStock = marketReady || existingReady;
+            latestRoundHasStock = marketReady || readyInstances.Length > 0;
             if (latestRoundHasStock)
             {
                 string found = String.Join("  ·  ", new[] { availableMarket, availableExisting }.Where(text => text.Length > 0));
@@ -709,6 +708,35 @@ namespace AutoDLWatch
             }
             else
                 taskbarAlert.Clear();
+        }
+
+        private static string DescribeExistingRound(ExistingInstanceCheck[] checks, int matchCount, int totalCount)
+        {
+            if (checks.Length == 0)
+                return "本轮未查询";
+            if (totalCount == 1)
+            {
+                var check = checks[0];
+                if (check.Error != null)
+                    return check.Error.Message;
+                var stock = check.Stock;
+                string cards = stock.IdleCards.HasValue ? "空闲 " + stock.IdleCards.Value + " 张" : "余量未知";
+                string detail = check.Instance.Name + " · " + cards + " · " + stock.Detail;
+                if (stock.Host != null && stock.Host.InstanceHourlyTotal.HasValue)
+                    detail += " · " + StockTree.FormatHourlyPrice(stock.Host.InstanceHourlyTotal.Value, perCard: false);
+                return detail;
+            }
+
+            int unknown = checks.Count(check => check.Stock != null && !check.Stock.IdleCards.HasValue);
+            int failed = checks.Count(check => check.Error != null);
+            string text = "符合条件 " + matchCount + " / " + totalCount + " 个";
+            if (unknown > 0)
+                text += " · " + unknown + " 个空闲卡数未知";
+            if (failed > 0)
+                text += " · " + failed + " 个查询失败";
+            if (checks.Length < totalCount)
+                text += " · " + (totalCount - checks.Length) + " 个本轮未查";
+            return text;
         }
 
         private static string DescribeMarket(HostStock[] hosts)
@@ -752,7 +780,7 @@ namespace AutoDLWatch
 
         private Task OpenExistingStartupAsync()
         {
-            var instance = existing.SelectedItem as ExistingInstance;
+            var instance = SelectedStartupInstance();
             if (instance == null)
                 return Task.FromResult(false);
             bool withoutGpu = noGpuStartup.Checked;
@@ -883,7 +911,7 @@ namespace AutoDLWatch
             region.Enabled = idle && marketEnabled.Checked && regions.Length > 0;
             gpu.Enabled = region.Enabled && region.Selected.Length > 0 && !needsRegionModels && regionLookup == null;
             marketCards.Enabled = idle && marketEnabled.Checked;
-            existing.Enabled = canUseInstances && (existingEnabled.Checked || existing.Items.Count > 0);
+            existing.Enabled = canUseInstances && existingInstances.Length > 0;
             existingCards.Enabled = canUseInstances && existingEnabled.Checked;
             ownedInstances.Enabled = canUseInstances;
             start.Enabled = idle;
@@ -904,7 +932,7 @@ namespace AutoDLWatch
             bool viewingStock = queryTabs.SelectedTab == stockTab;
             rentAndStart.Visible = viewingStock;
             rentAndStart.Enabled = ready && viewingStock && host != null && host.Id.Length > 0;
-            startExisting.Enabled = ready && existing.SelectedItem is ExistingInstance;
+            startExisting.Enabled = ready && SelectedStartupInstance() != null;
             noGpuStartup.Enabled = startExisting.Enabled;
         }
 
@@ -1119,17 +1147,6 @@ namespace AutoDLWatch
         private static CheckBox Check(string text)
         {
             return new CheckBox { Text = text, AutoSize = true, Anchor = AnchorStyles.Left };
-        }
-
-        private static ComboBox SelectBox(string accessibleName)
-        {
-            return new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = accessibleName };
-        }
-
-        private void SizePicker(ComboBox field, int dropDownWidth)
-        {
-            StretchField(field, 11);
-            field.DropDownWidth = Pixels(dropDownWidth);
         }
 
         private void StretchField(Control field, int gap)

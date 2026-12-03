@@ -14,20 +14,22 @@ namespace AutoDLWatch
         private readonly string allText;
         private readonly int dpi;
         private readonly List<string> choices = new List<string>();
-        private readonly HashSet<string> selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> selected;
         private readonly ToolStripDropDown popup;
         private readonly TableLayoutPanel popupLayout;
         private readonly CheckedListBox choiceList;
         private readonly Button selectAll;
         private readonly Button clearSelection;
+        private Func<string, string> choiceLabel;
         private bool binding;
 
-        internal MultiSelectButton(string emptyText, string countUnit, string allText, int dpi)
+        internal MultiSelectButton(string emptyText, string countUnit, string allText, int dpi, StringComparer comparer = null)
         {
             this.emptyText = emptyText ?? String.Empty;
             this.countUnit = countUnit ?? String.Empty;
             this.allText = allText;
             this.dpi = dpi > 0 ? dpi : 96;
+            selected = new HashSet<string>(comparer ?? StringComparer.OrdinalIgnoreCase);
 
             TextAlign = ContentAlignment.MiddleLeft;
             AutoEllipsis = true;
@@ -103,19 +105,22 @@ namespace AutoDLWatch
 
         internal event EventHandler SelectionChanged;
 
-        internal void SetChoices(IEnumerable<string> choices, IEnumerable<string> selected)
+        internal void SetChoices(IEnumerable<string> choices, IEnumerable<string> selected, Func<string, string> label = null)
         {
             if (IsDisposed || Disposing)
                 return;
             if (popup.Visible)
                 popup.Close(ToolStripDropDownCloseReason.CloseCalled);
 
+            choiceLabel = label ?? (choice => choice);
             this.choices.Clear();
             foreach (string choice in choices ?? Enumerable.Empty<string>())
             {
-                if (!String.IsNullOrWhiteSpace(choice) &&
-                    !this.choices.Contains(choice.Trim(), StringComparer.OrdinalIgnoreCase))
-                    this.choices.Add(choice.Trim());
+                if (String.IsNullOrWhiteSpace(choice))
+                    continue;
+                string key = label == null ? choice.Trim() : choice;
+                if (!this.choices.Contains(key, this.selected.Comparer))
+                    this.choices.Add(key);
             }
 
             this.selected.Clear();
@@ -125,8 +130,8 @@ namespace AutoDLWatch
                 {
                     if (!String.IsNullOrWhiteSpace(value))
                     {
-                        string match = this.choices.FirstOrDefault(choice =>
-                            String.Equals(choice, value.Trim(), StringComparison.OrdinalIgnoreCase));
+                        string key = label == null ? value.Trim() : value;
+                        string match = this.choices.FirstOrDefault(choice => this.selected.Comparer.Equals(choice, key));
                         if (match != null)
                             this.selected.Add(match);
                     }
@@ -138,7 +143,7 @@ namespace AutoDLWatch
             {
                 choiceList.Items.Clear();
                 foreach (string choice in this.choices)
-                    choiceList.Items.Add(choice, this.selected.Contains(choice));
+                    choiceList.Items.Add(choiceLabel(choice), this.selected.Contains(choice));
 
                 if (this.choices.Count == 0)
                 {
@@ -155,7 +160,7 @@ namespace AutoDLWatch
                 int listHeight = rows * rowHeight + Pixels(4);
                 int widest = 0;
                 foreach (string choice in this.choices)
-                    widest = Math.Max(widest, TextRenderer.MeasureText(choice, Font).Width + Pixels(38));
+                    widest = Math.Max(widest, TextRenderer.MeasureText(choiceLabel(choice), Font).Width + Pixels(38));
                 choiceList.HorizontalExtent = widest;
 
                 int width = Math.Max(Pixels(260), Math.Min(Pixels(420), widest + Pixels(18)));
@@ -252,20 +257,20 @@ namespace AutoDLWatch
 
         private void ApplySelection(IEnumerable<string> values)
         {
-            var next = new HashSet<string>(values ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+            var next = new HashSet<string>(values ?? Enumerable.Empty<string>(), selected.Comparer);
             bool changed = !selected.SetEquals(next);
 
             binding = true;
             try
             {
                 selected.Clear();
-                foreach (string choice in choices)
+                for (int index = 0; index < choices.Count; index++)
                 {
+                    string choice = choices[index];
                     bool check = next.Contains(choice);
                     if (check)
                         selected.Add(choice);
-                    int index = choiceList.Items.IndexOf(choice);
-                    if (index >= 0 && choiceList.GetItemChecked(index) != check)
+                    if (choiceList.GetItemChecked(index) != check)
                         choiceList.SetItemChecked(index, check);
                 }
             }
@@ -281,13 +286,13 @@ namespace AutoDLWatch
 
         private void UpdateButtonText()
         {
-            int count = selected.Count(value => choices.Contains(value, StringComparer.OrdinalIgnoreCase));
+            int count = selected.Count;
             if (count == 0)
                 Text = emptyText;
             else if (count == choices.Count && choices.Count > 0 && allText != null)
                 Text = allText;
             else if (count == 1)
-                Text = Selected[0];
+                Text = choiceLabel(Selected[0]);
             else
                 Text = count.ToString(CultureInfo.CurrentCulture) + countUnit;
 
@@ -341,7 +346,7 @@ namespace AutoDLWatch
             AccessibleName = "GPU 实例库存及主机配置";
         }
 
-        internal void ShowStock(HostStock[] market, HostStock existing, string existingName)
+        internal void ShowStock(HostStock[] market, ExistingInstanceCheck[] existing)
         {
             var rows = new List<StockRow>();
             var keys = new HashSet<string>(StringComparer.Ordinal);
@@ -353,14 +358,17 @@ namespace AutoDLWatch
                     HostStock stock = market[i];
                     if (stock != null)
                     {
-                        StockRow row = CreateRow(stock, false, null, i, keys);
+                        StockRow row = CreateRow(stock, null, i, keys);
                         rows.Add(row);
                         marketByKey.Add(row.Key, stock);
                     }
                 }
             }
-            if (existing != null)
-                rows.Add(CreateRow(existing, true, existingName, 0, keys));
+            foreach (ExistingInstanceCheck check in existing)
+            {
+                if (check.Stock.Host != null)
+                    rows.Add(CreateRow(check.Stock.Host, check.Instance, 0, keys));
+            }
 
             var previousNodes = Nodes.Cast<TreeNode>().ToList();
             var previousByKey = previousNodes.ToDictionary(node => (string)node.Tag, StringComparer.Ordinal);
@@ -485,19 +493,18 @@ namespace AutoDLWatch
             base.WndProc(ref message);
         }
 
-        private static StockRow CreateRow(HostStock stock, bool isExisting, string existingName,
-            int index, HashSet<string> usedKeys)
+        private static StockRow CreateRow(HostStock stock, ExistingInstance instance, int index, HashSet<string> usedKeys)
         {
-            string identity = !String.IsNullOrWhiteSpace(stock.Id) ? stock.Id.Trim() :
-                FirstNonEmpty(existingName, stock.Name, stock.Region + "|" + stock.Gpu + "|" + index.ToString(CultureInfo.InvariantCulture));
-            string scope = isExisting ? "existing" : "market";
-            string key = scope + ":" + Uri.EscapeDataString(identity);
+            bool isExisting = instance != null;
+            string identity = isExisting ? instance.Id : FirstNonEmpty(stock.Id, stock.Name,
+                stock.Region + "|" + stock.Gpu + "|" + index.ToString(CultureInfo.InvariantCulture));
+            string key = (isExisting ? "existing:" : "market:") + Uri.EscapeDataString(identity);
             string uniqueKey = key;
             int duplicate = 2;
             while (!usedKeys.Add(uniqueKey))
                 uniqueKey = key + "#" + (duplicate++).ToString(CultureInfo.InvariantCulture);
 
-            string displayName = isExisting ? FirstNonEmpty(existingName, stock.Name) : stock.Name;
+            string displayName = isExisting ? instance.Name : stock.Name;
             var parts = new List<string>();
             if (isExisting)
                 parts.Add("已有实例");
