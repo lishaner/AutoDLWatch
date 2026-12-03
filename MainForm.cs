@@ -81,7 +81,7 @@ namespace AutoDLWatch
 
             Text = "AutoDL 库存提醒";
             Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
-            StartPosition = FormStartPosition.CenterScreen;
+            StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
             Font = new Font("Microsoft YaHei UI", 9F);
             BackColor = Color.FromArgb(242, 245, 247);
@@ -303,7 +303,7 @@ namespace AutoDLWatch
             accountStatus.Visible = false;
             footer.Controls.Add(accountStatus, 0, 3);
 
-            Size working = Screen.FromControl(this).WorkingArea.Size;
+            Rectangle working = Screen.FromPoint(Cursor.Position).WorkingArea;
             int width = Math.Min(Pixels(778), Math.Max(Pixels(280), working.Width - Pixels(28)));
             int heightLimit = Math.Max(Pixels(200), working.Height - Pixels(45));
             ClientSize = new Size(width, heightLimit);
@@ -314,6 +314,8 @@ namespace AutoDLWatch
             ClientSize = new Size(width, Math.Min(heightLimit, root.Height + footer.Height + tabHeight + Pixels(18)));
             MinimumSize = SizeFromClientSize(new Size(Math.Min(width, Pixels(620) + tabWidth),
                 Math.Min(ClientSize.Height, Pixels(310) + tabHeight)));
+            Location = new Point(working.Left + Math.Max(0, (working.Width - Width) / 2),
+                working.Top + Math.Max(0, (working.Height - Height) / 2));
         }
 
         private Task RefreshCatalogAsync()
