@@ -131,7 +131,7 @@ namespace AutoDLWatch
         }
 
         internal async Task<string[]> GetRegionGpuModelsAsync(bool subAccount, string token, RegionGroup[] regions,
-            CancellationToken cancellation)
+            CancellationToken cancellation, string[] preferredOrder = null)
         {
             string[] signs = RegionSigns(regions);
             if (signs.Length == 0)
@@ -161,7 +161,8 @@ namespace AutoDLWatch
                     models.Add(name);
                 }
             }
-            return models.ToArray();
+            return (preferredOrder ?? new string[0]).Where(known.Contains).Concat(models)
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         }
 
         internal async Task<RegionGroup[]> GetRegionsAsync(CancellationToken cancellation)

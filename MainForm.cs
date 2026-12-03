@@ -339,7 +339,7 @@ namespace AutoDLWatch
             regions = availableRegions;
             modelCatalog = models;
             marketDataPage.SetRegions(availableRegions);
-            marketDataPage.SetModels(models);
+            marketDataPage.SetModelCatalog(models);
             string[] names = regions.Select(item => item.Name).ToArray();
             region.SetChoices(names, selectedAreas);
             gpu.SetChoices(models, selectedGpus);
@@ -421,11 +421,9 @@ namespace AutoDLWatch
             UpdateControls();
             try
             {
-                string[] available = await api.GetRegionGpuModelsAsync(subAccount.Checked, authorization, selectedRegions, source.Token);
+                string[] options = await api.GetRegionGpuModelsAsync(subAccount.Checked, authorization, selectedRegions,
+                    source.Token, modelCatalog);
                 source.Token.ThrowIfCancellationRequested();
-                var availableNames = new HashSet<string>(available, StringComparer.OrdinalIgnoreCase);
-                string[] options = modelCatalog.Where(availableNames.Contains).Concat(available)
-                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
                 gpu.SetChoices(options, gpu.Selected);
                 SetModelHint(options.Length == 0 ? "所选地区暂无已上架的 GPU 型号。" : "");
             }

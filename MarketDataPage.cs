@@ -15,6 +15,7 @@ namespace AutoDLWatch
         private static readonly Color Accent = Color.FromArgb(12, 102, 104);
         private static readonly Color Muted = Color.FromArgb(76, 94, 109);
         private static readonly Color Warning = Color.FromArgb(139, 69, 22);
+        private const string MarketHint = "查询当前账号可见的按量主机，平台未返回的字段留空。";
 
         private readonly AutoDlClient api;
         private readonly Func<string> readToken;
@@ -27,10 +28,15 @@ namespace AutoDLWatch
         private readonly Button export;
         private readonly DataGridView grid;
         private readonly Label status;
+        private readonly Label modelHint;
+        private readonly System.Windows.Forms.Timer regionDebounce = new System.Windows.Forms.Timer { Interval = 300 };
         private RegionGroup[] regions = new RegionGroup[0];
-        private string[] models = new string[0];
+        private string[] modelCatalog = new string[0];
+        private string[] modelOptions = new string[0];
         private MarketDataRow[] rows = new MarketDataRow[0];
         private CancellationTokenSource querySource;
+        private CancellationTokenSource regionLookup;
+        private bool needsRegionModels;
         private bool saving;
 
         internal MarketDataPage(AutoDlClient api, Func<string> readToken, Func<bool> useSubAccount, int dpi)
@@ -46,7 +52,11 @@ namespace AutoDLWatch
                 Name = "marketDataRegions", AccessibleName = "数据查询地区", Dock = DockStyle.Fill,
                 MinimumSize = new Size(0, Pixels(33)), Margin = new Padding(0, 0, Pixels(10), 0)
             };
-            regionPicker.SelectionChanged += (sender, args) => ClearResults("地区已更改，请重新查询。");
+            regionPicker.SelectionChanged += (sender, args) =>
+            {
+                ClearResults("地区已更改，请重新查询。");
+                RequestRegionModelRefresh();
+            };
             gpuPicker = new MultiSelectButton("不限型号", "种型号", "全部型号", dpi)
             {
                 Name = "marketDataGpuModels", AccessibleName = "数据查询 GPU 型号", Dock = DockStyle.Fill,
@@ -68,7 +78,10 @@ namespace AutoDLWatch
             grid = CreateGrid();
             status = MessageLabel("在「库存监控」填好网页令牌后，选择地区并查询。");
             status.Name = "marketDataStatus";
+            modelHint = MessageLabel(MarketHint);
+            modelHint.Name = "marketDataModelHint";
             BuildLayout();
+            regionDebounce.Tick += async (sender, args) => await RefreshRegionModelsAsync();
             UpdateActions();
         }
 
@@ -82,12 +95,16 @@ namespace AutoDLWatch
             bool selectionChanged = previous.Length != selected.Length
                 || previous.Any(name => !selected.Contains(name, StringComparer.OrdinalIgnoreCase));
             if (selectionChanged)
+            {
+                if (querySource != null)
+                    querySource.Cancel();
                 ClearResults("地区目录已更新，请重新查询。");
+            }
             else if (regions.Length == 0)
                 SetStatus("没有可用地区。点「读取地区」可重试。", true);
             else if (previous.Length == 0)
                 SetStatus("地区目录已加载，请先选择要查询的地区。");
-            UpdateActions();
+            RequestRegionModelRefresh();
         }
 
         internal void ResetAccount()
@@ -95,24 +112,123 @@ namespace AutoDLWatch
             if (querySource != null)
                 querySource.Cancel();
             ClearResults("账号设置已更改，请重新查询。");
+            RequestRegionModelRefresh();
         }
 
-        internal void SetModels(string[] available)
+        internal void SetModelCatalog(string[] available)
+        {
+            modelCatalog = available ?? new string[0];
+            RequestRegionModelRefresh();
+        }
+
+        private RegionGroup[] SelectedRegions()
+        {
+            string[] selected = regionPicker.Selected;
+            return regions.Where(region => selected.Contains(region.Name, StringComparer.OrdinalIgnoreCase)).ToArray();
+        }
+
+        private void RequestRegionModelRefresh()
+        {
+            StopRegionModelRefresh();
+            needsRegionModels = regionPicker.Selected.Length > 0;
+            if (needsRegionModels)
+                ScheduleRegionModelRefresh();
+            else
+            {
+                ApplyModelChoices(new string[0]);
+                SetModelHint(MarketHint);
+            }
+            UpdateActions();
+        }
+
+        private void ScheduleRegionModelRefresh()
+        {
+            if (!needsRegionModels || querySource != null || saving || IsDisposed)
+                return;
+            SetModelHint("正在按地区更新 GPU 型号…");
+            regionDebounce.Start();
+        }
+
+        private void StopRegionModelRefresh()
+        {
+            regionDebounce.Stop();
+            var pending = regionLookup;
+            regionLookup = null;
+            if (pending != null)
+                pending.Cancel();
+        }
+
+        private async Task RefreshRegionModelsAsync()
+        {
+            regionDebounce.Stop();
+            if (!needsRegionModels || querySource != null || saving || IsDisposed)
+                return;
+
+            needsRegionModels = false;
+            RegionGroup[] requested = SelectedRegions();
+            string authorization;
+            try
+            {
+                authorization = AutoDlClient.ReadToken(readToken());
+            }
+            catch (AutoDlException)
+            {
+                ApplyModelChoices(modelCatalog);
+                SetModelHint("粘贴网页令牌后，型号列表会随地区更新。");
+                UpdateActions();
+                return;
+            }
+
+            var source = new CancellationTokenSource();
+            regionLookup = source;
+            UpdateActions();
+            try
+            {
+                string[] options = await api.GetRegionGpuModelsAsync(useSubAccount(), authorization, requested,
+                    source.Token, modelCatalog);
+                source.Token.ThrowIfCancellationRequested();
+                if (!IsDisposed)
+                {
+                    ApplyModelChoices(options);
+                    SetModelHint(options.Length == 0 ? "所选地区暂无已上架的 GPU 型号。" : MarketHint);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (AutoDlException error)
+            {
+                if (!source.IsCancellationRequested && !IsDisposed)
+                {
+                    ApplyModelChoices(modelCatalog);
+                    SetModelHint("暂时无法按地区更新型号。 " + error.Message, true);
+                }
+            }
+            finally
+            {
+                if (regionLookup == source)
+                {
+                    regionLookup = null;
+                    if (!IsDisposed)
+                        UpdateActions();
+                }
+                source.Dispose();
+            }
+        }
+
+        private void ApplyModelChoices(string[] options)
         {
             string[] previousFilter = SelectedModels();
-            string[] selected = gpuPicker.Selected;
-            bool allSelected = selected.Length > 0 && selected.Length == models.Length;
-            models = available ?? new string[0];
-            gpuPicker.SetChoices(models, allSelected ? models : selected);
+            modelOptions = options;
+            gpuPicker.SetChoices(modelOptions, gpuPicker.Selected);
             if (rows.Length > 0 && !previousFilter.SequenceEqual(SelectedModels(), StringComparer.OrdinalIgnoreCase))
                 ClearResults("GPU 型号目录已更新，请重新查询。");
-            UpdateActions();
         }
 
         private string[] SelectedModels()
         {
             string[] selected = gpuPicker.Selected;
-            return selected.Length == models.Length ? new string[0] : selected;
+            return selected.Length == modelOptions.Length ? new string[0] : selected;
         }
 
         private void BuildLayout()
@@ -156,7 +272,7 @@ namespace AutoDLWatch
 
             layout.Controls.Add(filters, 0, 0);
             layout.Controls.Add(actions, 0, 1);
-            layout.Controls.Add(MessageLabel("查询当前账号可见的按量主机，平台未返回的字段留空。"), 0, 2);
+            layout.Controls.Add(modelHint, 0, 2);
             layout.Controls.Add(grid, 0, 3);
             layout.Controls.Add(status, 0, 4);
             Controls.Add(layout);
@@ -204,7 +320,7 @@ namespace AutoDLWatch
 
         private async Task QueryAsync()
         {
-            if (querySource != null || saving)
+            if (querySource != null || saving || needsRegionModels || regionLookup != null)
                 return;
             var source = new CancellationTokenSource();
             querySource = source;
@@ -219,18 +335,17 @@ namespace AutoDLWatch
                     if (IsDisposed)
                         return;
                     SetRegions(catalog);
-                    if (regions.Length > 0 && models.Length == 0)
+                    if (regions.Length > 0 && modelCatalog.Length == 0)
                     {
                         string[] available = await api.GetGpuModelsAsync(source.Token);
                         source.Token.ThrowIfCancellationRequested();
                         if (!IsDisposed)
-                            SetModels(available);
+                            SetModelCatalog(available);
                     }
                     return;
                 }
 
-                string[] selected = regionPicker.Selected;
-                var requested = regions.Where(region => selected.Contains(region.Name, StringComparer.OrdinalIgnoreCase)).ToArray();
+                RegionGroup[] requested = SelectedRegions();
                 if (requested.Length == 0)
                 {
                     SetStatus("请先选择要查询的地区。");
@@ -280,7 +395,10 @@ namespace AutoDLWatch
                 querySource = null;
                 source.Dispose();
                 if (!IsDisposed)
+                {
+                    ScheduleRegionModelRefresh();
                     UpdateActions();
+                }
             }
         }
 
@@ -329,7 +447,10 @@ namespace AutoDLWatch
             {
                 saving = false;
                 if (!IsDisposed)
+                {
+                    ScheduleRegionModelRefresh();
                     UpdateActions();
+                }
             }
         }
 
@@ -344,13 +465,20 @@ namespace AutoDLWatch
         private void UpdateActions()
         {
             bool available = querySource == null && !saving;
+            bool choicesReady = !needsRegionModels && regionLookup == null;
             regionPicker.Enabled = available && regions.Length > 0;
-            gpuPicker.Enabled = available && models.Length > 0;
+            gpuPicker.Enabled = available && choicesReady && modelOptions.Length > 0;
             query.Text = regions.Length == 0 ? "读取地区" : "查询主机";
-            query.Enabled = available && (regions.Length == 0 || regionPicker.Selected.Length > 0);
+            query.Enabled = available && choicesReady && (regions.Length == 0 || regionPicker.Selected.Length > 0);
             query.BackColor = query.Enabled ? Accent : Color.FromArgb(219, 230, 232);
             cancel.Enabled = querySource != null && !querySource.IsCancellationRequested;
-            export.Enabled = available && rows.Length > 0;
+            export.Enabled = available && choicesReady && rows.Length > 0;
+        }
+
+        private void SetModelHint(string text, bool error = false)
+        {
+            modelHint.Text = text;
+            modelHint.ForeColor = error ? Warning : Muted;
         }
 
         private void SetStatus(string text, bool error = false)
@@ -378,8 +506,14 @@ namespace AutoDLWatch
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && querySource != null)
-                querySource.Cancel();
+            if (disposing)
+            {
+                needsRegionModels = false;
+                StopRegionModelRefresh();
+                if (querySource != null)
+                    querySource.Cancel();
+                regionDebounce.Dispose();
+            }
             base.Dispose(disposing);
         }
     }
