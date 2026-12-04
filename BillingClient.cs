@@ -100,6 +100,16 @@ namespace AutoDLWatch
             if (!CanRent(machine, idle.Value, cards, host.Gpu, new[] { region }))
                 throw new AutoDlException("所选主机的型号、地区或起租条件已变化，请刷新后重新选择。");
 
+            return await GetRentalPreviewHourlyAsync(subAccount, token, host, cards, cancellation).ConfigureAwait(false);
+        }
+
+        internal async Task<decimal> GetRentalPreviewHourlyAsync(bool subAccount, string token, HostStock host, int cards,
+            CancellationToken cancellation)
+        {
+            string machineId = RentalMachineId(host);
+            if (cards < 1)
+                throw new AutoDlException("请输入需要租用的卡数。");
+
             var quote = Map(await CallAsync(AccountPath(subAccount, "/order/price/preview"), token,
                 PaygPricePayload(machineId, cards), cancellation).ConfigureAwait(false));
             decimal? listed = YuanPrice(quote, "origin_price");

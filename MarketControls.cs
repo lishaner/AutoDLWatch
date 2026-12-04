@@ -335,6 +335,8 @@ namespace AutoDLWatch
         private readonly Dictionary<string, HostStock> marketByKey = new Dictionary<string, HostStock>(StringComparer.Ordinal);
         private readonly Dictionary<string, ExistingInstance> existingByKey = new Dictionary<string, ExistingInstance>(StringComparer.Ordinal);
         private readonly HashSet<string> selectedKeys = new HashSet<string>(StringComparer.Ordinal);
+        private int marketCards = 1;
+        private Func<HostStock, decimal?> marketQuote;
         private bool changingSelection;
 
         internal event EventHandler SelectionChanged;
@@ -352,8 +354,11 @@ namespace AutoDLWatch
             AccessibleName = "GPU 实例库存及主机配置";
         }
 
-        internal void ShowStock(HostStock[] market, ExistingInstanceCheck[] existing)
+        internal void ShowStock(HostStock[] market, ExistingInstanceCheck[] existing, int marketCards = 1,
+            Func<HostStock, decimal?> marketQuote = null)
         {
+            this.marketCards = Math.Max(1, marketCards);
+            this.marketQuote = marketQuote;
             var rows = new List<StockRow>();
             var keys = new HashSet<string>(StringComparer.Ordinal);
             marketByKey.Clear();
@@ -365,7 +370,7 @@ namespace AutoDLWatch
                     HostStock stock = market[i];
                     if (stock != null)
                     {
-                        StockRow row = CreateRow(stock, null, i, keys);
+                        StockRow row = CreateRow(stock, null, i, keys, this.marketCards, this.marketQuote);
                         rows.Add(row);
                         marketByKey.Add(row.Key, stock);
                     }
@@ -375,7 +380,7 @@ namespace AutoDLWatch
             {
                 if (check.Stock.Host != null)
                 {
-                    StockRow row = CreateRow(check.Stock.Host, check.Instance, 0, keys);
+                    StockRow row = CreateRow(check.Stock.Host, check.Instance, 0, keys, this.marketCards, this.marketQuote);
                     rows.Add(row);
                     existingByKey.Add(row.Key, check.Instance);
                 }
@@ -484,6 +489,40 @@ namespace AutoDLWatch
             }
             if (selectionChanged)
                 RaiseSelectionChanged();
+        }
+
+        internal void RefreshMarketQuote(string hostId)
+        {
+            if (String.IsNullOrWhiteSpace(hostId) || marketQuote == null)
+                return;
+
+            foreach (TreeNode node in Nodes)
+            {
+                HostStock stock;
+                if (marketByKey.TryGetValue(TagOf(node), out stock) &&
+                    String.Equals(stock.Id, hostId, StringComparison.Ordinal))
+                    node.Text = CreateRowText(stock, null, marketCards, marketQuote);
+            }
+        }
+
+        internal HostStock[] VisibleMarketHosts()
+        {
+            if (!Visible || TopNode == null || VisibleCount <= 0)
+                return new HostStock[0];
+
+            var hosts = new List<HostStock>();
+            var visitedKeys = new HashSet<string>(StringComparer.Ordinal);
+            TreeNode node = TopNode;
+            int visibleNodes = VisibleCount;
+            for (int i = 0; node != null && i < visibleNodes; i++, node = node.NextVisibleNode)
+            {
+                string key = RootKeyOf(node);
+                HostStock stock;
+                if (key != null && visitedKeys.Add(key) && marketByKey.TryGetValue(key, out stock) &&
+                    !String.IsNullOrWhiteSpace(stock.Id))
+                    hosts.Add(stock);
+            }
+            return hosts.ToArray();
         }
 
         internal HostStock SelectedMarketHost
@@ -614,7 +653,8 @@ namespace AutoDLWatch
             base.WndProc(ref message);
         }
 
-        private static StockRow CreateRow(HostStock stock, ExistingInstance instance, int index, HashSet<string> usedKeys)
+        private static StockRow CreateRow(HostStock stock, ExistingInstance instance, int index, HashSet<string> usedKeys,
+            int marketCards, Func<HostStock, decimal?> marketQuote)
         {
             bool isExisting = instance != null;
             string identity = isExisting ? instance.Id : FirstNonEmpty(stock.Id, stock.Name,
@@ -625,24 +665,7 @@ namespace AutoDLWatch
             while (!usedKeys.Add(uniqueKey))
                 uniqueKey = key + "#" + (duplicate++).ToString(CultureInfo.InvariantCulture);
 
-            var parts = new List<string>
-            {
-                Available(stock.Gpu),
-                Available(stock.Region),
-                String.IsNullOrWhiteSpace(stock.Name) ? "主机编号未知" : stock.Name.Trim()
-            };
-            if (isExisting)
-            {
-                parts.Insert(0, "已有实例");
-                parts.Add(Available(instance.Name));
-            }
-            parts.Add("空闲 " + stock.IdleCards.ToString(CultureInfo.CurrentCulture) + " 张");
-            decimal? price = isExisting ? stock.InstanceHourlyTotal : stock.ListedHourlyPerCard;
-            if (price.HasValue)
-                parts.Add(FormatHourlyPrice(price.Value, perCard: !isExisting));
-            else if (!isExisting)
-                parts.Add("参考价暂缺");
-
+            string text = CreateRowText(stock, instance, marketCards, marketQuote);
             string total = stock.TotalCards.HasValue
                 ? stock.TotalCards.Value.ToString(CultureInfo.CurrentCulture)
                 : "未知";
@@ -656,12 +679,48 @@ namespace AutoDLWatch
                 "显卡卡数：空闲 " + stock.IdleCards.ToString(CultureInfo.CurrentCulture) +
                     " / 总数 " + total
             };
-            return new StockRow(uniqueKey, String.Join(" · ", parts), details);
+            return new StockRow(uniqueKey, text, details);
+        }
+
+        private static string CreateRowText(HostStock stock, ExistingInstance instance, int marketCards,
+            Func<HostStock, decimal?> marketQuote)
+        {
+            bool isExisting = instance != null;
+            var parts = new List<string>
+            {
+                Available(stock.Gpu),
+                Available(stock.Region),
+                String.IsNullOrWhiteSpace(stock.Name) ? "主机编号未知" : stock.Name.Trim()
+            };
+            if (isExisting)
+            {
+                parts.Insert(0, "已有实例");
+                parts.Add(Available(instance.Name));
+            }
+            parts.Add("空闲 " + stock.IdleCards.ToString(CultureInfo.CurrentCulture) + " 张");
+            if (isExisting)
+            {
+                if (stock.InstanceHourlyTotal.HasValue)
+                    parts.Add(FormatHourlyPrice(stock.InstanceHourlyTotal.Value, perCard: false));
+            }
+            else
+            {
+                decimal? quote = marketQuote == null ? null : marketQuote(stock);
+                if (quote.HasValue)
+                    parts.Add(String.Format(CultureInfo.CurrentCulture,
+                        "租用报价 ¥{0:0.###}/小时（{1} 张）", quote.Value, marketCards));
+                else if (stock.ListedHourlyPerCard.HasValue)
+                    parts.Add(String.Format(CultureInfo.CurrentCulture,
+                        "参考价 ¥{0:0.###}/卡·小时", stock.ListedHourlyPerCard.Value));
+                else
+                    parts.Add("参考价暂缺");
+            }
+            return String.Join(" · ", parts);
         }
 
         internal static string FormatHourlyPrice(decimal price, bool perCard)
         {
-            return String.Format(CultureInfo.CurrentCulture, "平台价 ¥{0:0.###}{1}", price, perCard ? "/卡·小时" : "/小时");
+            return String.Format(CultureInfo.CurrentCulture, "租用报价 ¥{0:0.###}{1}", price, perCard ? "/卡·小时" : "/小时");
         }
 
         private static string FormatGiB(long? bytes)

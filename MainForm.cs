@@ -638,6 +638,8 @@ namespace AutoDLWatch
             int interval, int marketMinimum, bool useSubAccount, bool tokenSaved, CancellationToken cancellation)
         {
             bool watchMarket = models.Length > 0;
+            var rentalPrices = new RentalPreviewPrices();
+            Task pricing = Task.FromResult(false);
             int failures = 0;
             while (true)
             {
@@ -666,7 +668,8 @@ namespace AutoDLWatch
                     : new ExistingInstanceCheck[0];
 
                 cancellation.ThrowIfCancellationRequested();
-                ShowRound(watchMarket, marketStock, marketError, current.Length, existingMinimum, existingChecks);
+                ShowRound(watchMarket, marketStock, marketError, current.Length, existingMinimum, existingChecks,
+                    marketMinimum, rentalPrices.GetPrice);
 
                 var errors = existingChecks.Select(check => check.Error).Concat(new[] { marketError }).Where(error => error != null).ToArray();
                 if (errors.Any(error => error.AuthorizationFailed))
@@ -679,7 +682,55 @@ namespace AutoDLWatch
                 failures = incomplete ? Math.Min(failures + 1, 8) : 0;
                 int retryAfter = errors.Select(error => error.RetryAfterSeconds.GetValueOrDefault()).DefaultIfEmpty(0).Max();
                 int wait = PollBackoff.NextSeconds(interval, failures, retryAfter);
+
+                if (pricing.IsCompleted)
+                {
+                    await pricing;
+                    if (marketStock != null && marketStock.Hosts.Length > 0 && rentalPrices.CanRequest &&
+                        !errors.Any(error => error.Limited || error.RetryAfterSeconds.HasValue))
+                        pricing = RefreshRentalPricesAsync(useSubAccount, authorization, marketMinimum, rentalPrices, cancellation);
+                }
                 await WaitForNextRoundAsync(wait, incomplete, tokenSaved, cancellation);
+            }
+        }
+
+        private async Task RefreshRentalPricesAsync(bool useSubAccount, string authorization, int cards, RentalPreviewPrices prices,
+            CancellationToken cancellation)
+        {
+            const int quotesPerRound = 4;
+            try
+            {
+                for (int i = 0; i < quotesPerRound && accountOperation == null; i++)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    HostStock host = stockTree.VisibleMarketHosts().FirstOrDefault(prices.NeedsQuote);
+                    if (host == null)
+                        return;
+
+                    decimal? amount = null;
+                    try
+                    {
+                        amount = await api.GetRentalPreviewHourlyAsync(useSubAccount, authorization, host, cards, cancellation);
+                    }
+                    catch (AutoDlException error)
+                    {
+                        if (error.AuthorizationFailed || error.Limited || error.RetryAfterSeconds.HasValue)
+                        {
+                            prices.DeferRequests(error);
+                            return;
+                        }
+                    }
+
+                    cancellation.ThrowIfCancellationRequested();
+                    prices.Remember(host, amount);
+                    if (amount.HasValue)
+                        stockTree.RefreshMarketQuote(host.Id);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (!cancellation.IsCancellationRequested)
+                    throw;
             }
         }
 
@@ -703,7 +754,7 @@ namespace AutoDLWatch
         }
 
         private void ShowRound(bool watchMarket, MarketAvailability marketStock, AutoDlException marketError, int existingCount,
-            int existingMinimum, ExistingInstanceCheck[] existingChecks)
+            int existingMinimum, ExistingInstanceCheck[] existingChecks, int rentalCards, Func<HostStock, decimal?> marketQuote)
         {
             string checkedAt = DateTime.Now.ToString("HH:mm:ss") + "  ";
             HostStock[] marketHosts = marketStock == null ? new HostStock[0] : marketStock.Hosts;
@@ -740,7 +791,7 @@ namespace AutoDLWatch
                 SetRow(existingResult, "请选择要监控的已有实例。", caution: true);
             }
 
-            stockTree.ShowStock(marketHosts, readyInstances);
+            stockTree.ShowStock(marketHosts, readyInstances, rentalCards, marketQuote);
             stockTree.Visible = stockTree.Nodes.Count > 0;
             UpdateBillingButtons();
             latestRoundHasStock = marketReady || readyInstances.Length > 0;
@@ -999,6 +1050,8 @@ namespace AutoDLWatch
             }
             finally
             {
+                if (monitor)
+                    source.Cancel();
                 source.Dispose();
                 operation = null;
                 polling = false;

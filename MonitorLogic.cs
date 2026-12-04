@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace AutoDLWatch
 {
@@ -79,6 +80,58 @@ namespace AutoDLWatch
         internal string EmptyDetail { get; private set; }
         internal int UnknownStockCount { get; private set; }
         internal AutoDlException PartialError { get; private set; }
+    }
+
+    internal sealed class RentalPreviewPrices
+    {
+        private const int QuoteLifetimeSeconds = 60;
+        private readonly Dictionary<string, Quote> quotes = new Dictionary<string, Quote>(StringComparer.Ordinal);
+        private DateTime resumeRequestsAt;
+
+        internal bool CanRequest { get { return DateTime.UtcNow >= resumeRequestsAt; } }
+
+        internal bool NeedsQuote(HostStock host)
+        {
+            return FindQuote(host) == null;
+        }
+
+        internal decimal? GetPrice(HostStock host)
+        {
+            Quote quote = FindQuote(host);
+            return quote == null ? null : quote.Amount;
+        }
+
+        internal void Remember(HostStock host, decimal? amount)
+        {
+            quotes[host.Id] = new Quote(host.ListedHourlyPerCard, amount, DateTime.UtcNow.AddSeconds(QuoteLifetimeSeconds));
+        }
+
+        internal void DeferRequests(AutoDlException error)
+        {
+            resumeRequestsAt = error.AuthorizationFailed ? DateTime.MaxValue
+                : DateTime.UtcNow.AddSeconds(Math.Max(QuoteLifetimeSeconds, error.RetryAfterSeconds.GetValueOrDefault()));
+        }
+
+        private Quote FindQuote(HostStock host)
+        {
+            Quote quote;
+            return quotes.TryGetValue(host.Id, out quote) && quote.ValidUntil > DateTime.UtcNow && quote.ListedRate == host.ListedHourlyPerCard
+                ? quote : null;
+        }
+
+        private sealed class Quote
+        {
+            internal readonly decimal? ListedRate;
+            internal readonly decimal? Amount;
+            internal readonly DateTime ValidUntil;
+
+            internal Quote(decimal? listedRate, decimal? amount, DateTime validUntil)
+            {
+                ListedRate = listedRate;
+                Amount = amount;
+                ValidUntil = validUntil;
+            }
+        }
     }
 
     internal static class PollBackoff
