@@ -96,7 +96,8 @@ namespace AutoDLWatch
             region = new MultiSelectButton("勾选地区", "个地区", "全部地区", layoutDpi) { Name = "regionChoices", AccessibleName = "租用地区" };
             existing = new MultiSelectButton("勾选已有实例", "个实例", "全部实例", layoutDpi, StringComparer.Ordinal)
                 { Name = "existingChoices", AccessibleName = "勾选已有实例" };
-            stockTree = new StockTree(layoutDpi) { Name = "matchingHosts", AccessibleName = "符合条件的主机，点主机展开配置" };
+            stockTree = new StockTree(layoutDpi) { Name = "matchingHosts", AccessibleName = "符合条件的主机",
+                AccessibleDescription = "按住 Ctrl 可多选，点左侧加号展开配置" };
             lastMatch.Name = "lastStock";
             modelHint.Name = "modelHint";
             status.Name = "pollStatus";
@@ -134,11 +135,10 @@ namespace AutoDLWatch
             BuildLayout();
             regionDebounce.Tick += async (sender, args) => await RefreshRegionGpuChoicesAsync();
             region.SelectionChanged += (sender, args) => RequestRegionModelRefresh();
-            stockTree.AfterSelect += (sender, args) => UpdateBillingButtons();
+            stockTree.SelectionChanged += (sender, args) => UpdateBillingButtons();
             queryTabs.SelectedIndexChanged += (sender, args) =>
             {
-                if (queryTabs.SelectedTab != ownedTab)
-                    ClearStartupSelection();
+                ClearActionSelection();
                 UpdateBillingButtons();
             };
             marketEnabled.CheckedChanged += async (sender, args) =>
@@ -160,7 +160,7 @@ namespace AutoDLWatch
             ownedInstances.MouseDown += (sender, args) =>
             {
                 if (ownedInstances.HitTest(args.Location).Item == null)
-                    ClearStartupSelection();
+                    ClearActionSelection();
             };
             noGpuStartup.CheckedChanged += (sender, args) => UpdateBillingButtons();
             token.TextChanged += (sender, args) => AccountChanged();
@@ -194,7 +194,7 @@ namespace AutoDLWatch
                 bool viewingMonitor = pages.SelectedTab == monitoringTab;
                 AcceptButton = viewingMonitor ? start : null;
                 if (!viewingMonitor)
-                    ClearStartupSelection();
+                    ClearActionSelection();
                 UpdateBillingButtons();
             };
             Controls.Add(pages);
@@ -364,6 +364,9 @@ namespace AutoDLWatch
         private void AccountChanged()
         {
             marketDataPage.ResetAccount();
+            ClearActionSelection();
+            stockTree.ShowStock(new HostStock[0], new ExistingInstanceCheck[0]);
+            stockTree.Visible = false;
             existingInstances = new ExistingInstance[0];
             existing.SetChoices(null, null);
             existingDefaultCards = 1;
@@ -372,6 +375,7 @@ namespace AutoDLWatch
             ownedInstances.Visible = false;
             ownedHint.Text = "点「读取实例」查看账号里的普通容器。";
             ownedHint.Visible = true;
+            SetRow(marketResult, marketEnabled.Checked ? "待查询" : "未启用");
             SetRow(existingResult, existingEnabled.Checked ? "待查询" : "未启用");
             RequestRegionModelRefresh();
             UpdateControls();
@@ -551,15 +555,18 @@ namespace AutoDLWatch
 
         private ExistingInstance[] SelectedStartupInstances()
         {
+            if (queryTabs.SelectedTab == stockTab && stockTree.Visible)
+                return stockTree.SelectedExistingInstances;
             if (queryTabs.SelectedTab != ownedTab || !ownedInstances.Visible)
                 return new ExistingInstance[0];
             return ownedInstances.SelectedItems.Cast<ListViewItem>()
                 .Select(row => (ExistingInstance)row.Tag).ToArray();
         }
 
-        private void ClearStartupSelection()
+        private void ClearActionSelection()
         {
             ownedInstances.SelectedIndices.Clear();
+            stockTree.ClearSelection();
         }
 
         bool IMessageFilter.PreFilterMessage(ref Message message)
@@ -568,8 +575,9 @@ namespace AutoDLWatch
             {
                 var target = Control.FromChildHandle(message.HWnd);
                 if (target != null && target.FindForm() == this &&
-                    target != ownedInstances && target != startExisting && target != noGpuStartup)
-                    ClearStartupSelection();
+                    target != ownedInstances && target != stockTree && target != startExisting
+                    && target != noGpuStartup && target != rentAndStart)
+                    ClearActionSelection();
             }
             return false;
         }
@@ -740,7 +748,7 @@ namespace AutoDLWatch
             {
                 string found = String.Join("  ·  ", new[] { availableMarket, availableExisting }.Where(text => text.Length > 0));
                 SetRow(lastMatch, "上次有货  " + checkedAt + found, ready: true);
-                taskbarAlert.Begin("AutoDL 有空闲 GPU");
+                taskbarAlert.Begin();
             }
             else
                 taskbarAlert.Clear();
@@ -788,7 +796,7 @@ namespace AutoDLWatch
 
         private Task OpenRentalAsync()
         {
-            HostStock host = stockTree.SelectedMarketHost;
+            HostStock host = queryTabs.SelectedTab == stockTab && stockTree.Visible ? stockTree.SelectedMarketHost : null;
             if (host == null)
                 return Task.FromResult(false);
             int cards = (int)marketCards.Value;
@@ -839,7 +847,7 @@ namespace AutoDLWatch
                 return;
             }
 
-            ClearStartupSelection();
+            ClearActionSelection();
             SetAccountStatus("正在向 AutoDL 提交" + mode + "请求…");
             await api.SubmitInstanceStartupAsync(useSubAccount, authorization, instance, quote, cancellation);
             cancellation.ThrowIfCancellationRequested();
@@ -875,7 +883,7 @@ namespace AutoDLWatch
                 return;
             }
 
-            ClearStartupSelection();
+            ClearActionSelection();
             int submitted = 0;
             bool stop = false;
             for (int i = 0; i < instances.Length; i++)
@@ -1050,8 +1058,8 @@ namespace AutoDLWatch
             HostStock host = stockTree.SelectedMarketHost;
             bool viewingStock = queryTabs.SelectedTab == stockTab;
             rentAndStart.Visible = viewingStock;
-            rentAndStart.Enabled = ready && viewingStock && host != null && host.Id.Length > 0;
-            int selectedCount = queryTabs.SelectedTab == ownedTab && ownedInstances.Visible ? ownedInstances.SelectedIndices.Count : 0;
+            rentAndStart.Enabled = ready && viewingStock && stockTree.Visible && host != null && host.Id.Length > 0;
+            int selectedCount = SelectedStartupInstances().Length;
             bool needsSingle = noGpuStartup.Checked && selectedCount > 1;
             startExisting.Text = needsSingle ? "请选择一台" : "开机…";
             startExisting.Enabled = ready && selectedCount > 0 && !needsSingle;
@@ -1096,7 +1104,7 @@ namespace AutoDLWatch
             if (!minimized)
                 taskbarAlert.Clear();
             else if (polling && latestRoundHasStock)
-                taskbarAlert.Begin("AutoDL 有空闲 GPU");
+                taskbarAlert.Begin();
         }
 
         protected override void OnActivated(EventArgs e)
@@ -1110,7 +1118,7 @@ namespace AutoDLWatch
         {
             base.OnDeactivate(e);
             if (!exiting && accountOperation == null)
-                ClearStartupSelection();
+                ClearActionSelection();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1137,9 +1145,7 @@ namespace AutoDLWatch
 
         protected override void WndProc(ref Message message)
         {
-            if (message.Msg == TaskbarAlert.ButtonCreatedMessage && TaskbarAlert.ButtonCreatedMessage != 0 && taskbarAlert != null)
-                taskbarAlert.AttachTaskbar();
-            else if (message.Msg == Program.RestoreMessage && Program.RestoreMessage != 0)
+            if (message.Msg == Program.RestoreMessage && Program.RestoreMessage != 0)
                 ShowWindow();
             base.WndProc(ref message);
         }

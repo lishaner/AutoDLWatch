@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -8,92 +9,50 @@ namespace AutoDLWatch
 {
     internal sealed class TaskbarAlert : IDisposable
     {
-        internal static readonly int ButtonCreatedMessage = RegisterWindowMessage("TaskbarButtonCreated");
         private const uint FlashTaskbarUntilForeground = 2 | 12;
 
         private readonly Form window;
         private readonly Icon normalIcon;
-        private readonly Icon redIcon = DrawIcon(32);
-        private readonly Icon redBadge = DrawIcon(16);
-        private readonly Timer blink = new Timer { Interval = 650 };
-        private ITaskbarList3 taskbar;
-        private bool red;
+        private readonly Icon alertIcon;
+        private readonly Timer foregroundExpiry = new Timer { Interval = 2600 };
+        private bool active;
         private bool disposed;
-        private int foregroundTicks;
-        private string description;
 
         internal TaskbarAlert(Form window)
         {
             this.window = window;
             normalIcon = window.Icon;
-            blink.Tick += (sender, args) =>
-            {
-                if (foregroundTicks > 0 && --foregroundTicks == 0)
-                    Clear();
-                else
-                    ShowFrame(!red);
-            };
+            alertIcon = DrawBadge(normalIcon ?? SystemIcons.Application);
+            foregroundExpiry.Tick += (sender, args) => Clear();
         }
 
-        internal void AttachTaskbar()
+        internal void Begin()
         {
             if (disposed)
                 return;
 
-            ReleaseTaskbar();
-            try
+            if (!active)
             {
-                taskbar = (ITaskbarList3)new TaskbarList();
-                if (taskbar.HrInit() < 0)
-                    ReleaseTaskbar();
+                window.Icon = alertIcon;
+                active = true;
             }
-            catch (COMException)
-            {
-                ReleaseTaskbar();
-            }
-            if (blink.Enabled)
-                ShowFrame(red);
-        }
 
-        internal void Begin(string message)
-        {
-            if (disposed)
-                return;
+            foregroundExpiry.Stop();
+            if (window.IsHandleCreated && window.WindowState != FormWindowState.Minimized && GetForegroundWindow() == window.Handle)
+                foregroundExpiry.Start();
 
-            description = message;
-            foregroundTicks = window.WindowState != FormWindowState.Minimized && GetForegroundWindow() == window.Handle ? 4 : 0;
-            blink.Stop();
-            blink.Start();
-            ShowFrame(true);
-            if (blink.Enabled)
-                FlashNative(FlashTaskbarUntilForeground);
+            FlashNative(FlashTaskbarUntilForeground);
         }
 
         internal void Clear()
         {
-            if (disposed || (!blink.Enabled && !red))
+            if (disposed || !active)
                 return;
 
-            blink.Stop();
-            ShowFrame(false);
+            foregroundExpiry.Stop();
+            window.Icon = normalIcon;
+            active = false;
             FlashNative(0);
-        }
-
-        private void ShowFrame(bool on)
-        {
-            red = on;
-            window.Icon = on ? redIcon : normalIcon;
-            if (taskbar == null || !window.IsHandleCreated)
-                return;
-            try
-            {
-                if (taskbar.SetOverlayIcon(window.Handle, on ? redBadge.Handle : IntPtr.Zero, on ? description : null) < 0)
-                    ReleaseTaskbar();
-            }
-            catch (COMException)
-            {
-                ReleaseTaskbar();
-            }
         }
 
         private void FlashNative(uint flags)
@@ -110,16 +69,34 @@ namespace AutoDLWatch
             FlashWindowEx(ref request);
         }
 
-        private static Icon DrawIcon(int size)
+        private static Icon DrawBadge(Icon sourceIcon)
         {
-            using (var bitmap = new Bitmap(size, size))
+            using (var source = sourceIcon.ToBitmap())
+            using (var bitmap = new Bitmap(source.Width, source.Height, PixelFormat.Format32bppArgb))
             using (var canvas = Graphics.FromImage(bitmap))
+            using (var outlineBrush = new SolidBrush(Color.FromArgb(155, 72, 12, 20)))
             using (var redBrush = new SolidBrush(Color.FromArgb(211, 24, 43)))
             {
+                canvas.CompositingMode = CompositingMode.SourceCopy;
+                canvas.DrawImageUnscaled(source, 0, 0);
+                canvas.CompositingMode = CompositingMode.SourceOver;
                 canvas.SmoothingMode = SmoothingMode.AntiAlias;
-                canvas.FillEllipse(redBrush, 1, 1, size - 2, size - 2);
-                canvas.FillRectangle(Brushes.White, size * 0.44F, size * 0.24F, size * 0.12F, size * 0.29F);
-                canvas.FillEllipse(Brushes.White, size * 0.43F, size * 0.68F, size * 0.14F, size * 0.14F);
+                canvas.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+                float iconSize = Math.Min(bitmap.Width, bitmap.Height);
+                float diameter = Math.Min(iconSize - 1, Math.Max(6, iconSize * 0.47F));
+                float left = bitmap.Width - diameter - 0.5F;
+                const float top = 0.5F;
+                float outline = Math.Max(0.65F, iconSize * 0.025F);
+                canvas.FillEllipse(outlineBrush, left, top, diameter, diameter);
+                canvas.FillEllipse(redBrush, left + outline, top + outline, diameter - 2 * outline, diameter - 2 * outline);
+
+                float centerX = left + diameter / 2;
+                float barWidth = Math.Max(1.15F, diameter * 0.17F);
+                canvas.FillRectangle(Brushes.White, centerX - barWidth / 2, top + diameter * 0.23F, barWidth, diameter * 0.38F);
+                float dotSize = Math.Max(1.2F, diameter * 0.15F);
+                canvas.FillEllipse(Brushes.White, centerX - dotSize / 2, top + diameter * 0.68F, dotSize, dotSize);
+
                 IntPtr handle = bitmap.GetHicon();
                 try
                 {
@@ -132,15 +109,6 @@ namespace AutoDLWatch
             }
         }
 
-        private void ReleaseTaskbar()
-        {
-            if (taskbar != null)
-            {
-                Marshal.ReleaseComObject(taskbar);
-                taskbar = null;
-            }
-        }
-
         public void Dispose()
         {
             if (disposed)
@@ -148,10 +116,8 @@ namespace AutoDLWatch
 
             Clear();
             disposed = true;
-            blink.Dispose();
-            redIcon.Dispose();
-            redBadge.Dispose();
-            ReleaseTaskbar();
+            foregroundExpiry.Dispose();
+            alertIcon.Dispose();
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -164,9 +130,6 @@ namespace AutoDLWatch
             internal uint Timeout;
         }
 
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int RegisterWindowMessage(string name);
-
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
 
@@ -177,29 +140,5 @@ namespace AutoDLWatch
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool DestroyIcon(IntPtr icon);
-
-        [ComImport, Guid("56FDF344-FD6D-11D0-958A-006097C9A090")]
-        private class TaskbarList { }
-
-        [ComImport, Guid("EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        private interface ITaskbarList3
-        {
-            [PreserveSig] int HrInit();
-            [PreserveSig] int AddTab(IntPtr window);
-            [PreserveSig] int DeleteTab(IntPtr window);
-            [PreserveSig] int ActivateTab(IntPtr window);
-            [PreserveSig] int SetActiveAlt(IntPtr window);
-            [PreserveSig] int MarkFullscreenWindow(IntPtr window, [MarshalAs(UnmanagedType.Bool)] bool fullscreen);
-            [PreserveSig] int SetProgressValue(IntPtr window, ulong completed, ulong total);
-            [PreserveSig] int SetProgressState(IntPtr window, uint flags);
-            [PreserveSig] int RegisterTab(IntPtr tab, IntPtr window);
-            [PreserveSig] int UnregisterTab(IntPtr tab);
-            [PreserveSig] int SetTabOrder(IntPtr tab, IntPtr before);
-            [PreserveSig] int SetTabActive(IntPtr tab, IntPtr window, uint reserved);
-            [PreserveSig] int ThumbBarAddButtons(IntPtr window, uint count, IntPtr buttons);
-            [PreserveSig] int ThumbBarUpdateButtons(IntPtr window, uint count, IntPtr buttons);
-            [PreserveSig] int ThumbBarSetImageList(IntPtr window, IntPtr images);
-            [PreserveSig] int SetOverlayIcon(IntPtr window, IntPtr icon, [MarshalAs(UnmanagedType.LPWStr)] string description);
-        }
     }
 }

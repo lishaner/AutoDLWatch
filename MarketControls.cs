@@ -330,8 +330,14 @@ namespace AutoDLWatch
         private const int DetailCount = 3;
         private const int WmLeftButtonDown = 0x0201;
         private const int WmLeftButtonDoubleClick = 0x0203;
+        private const long MkControl = 0x0008;
         private readonly int dpi;
         private readonly Dictionary<string, HostStock> marketByKey = new Dictionary<string, HostStock>(StringComparer.Ordinal);
+        private readonly Dictionary<string, ExistingInstance> existingByKey = new Dictionary<string, ExistingInstance>(StringComparer.Ordinal);
+        private readonly HashSet<string> selectedKeys = new HashSet<string>(StringComparer.Ordinal);
+        private bool changingSelection;
+
+        internal event EventHandler SelectionChanged;
 
         internal StockTree(int dpi)
         {
@@ -351,6 +357,7 @@ namespace AutoDLWatch
             var rows = new List<StockRow>();
             var keys = new HashSet<string>(StringComparer.Ordinal);
             marketByKey.Clear();
+            existingByKey.Clear();
             if (market != null)
             {
                 for (int i = 0; i < market.Length; i++)
@@ -367,7 +374,11 @@ namespace AutoDLWatch
             foreach (ExistingInstanceCheck check in existing)
             {
                 if (check.Stock.Host != null)
-                    rows.Add(CreateRow(check.Stock.Host, check.Instance, 0, keys));
+                {
+                    StockRow row = CreateRow(check.Stock.Host, check.Instance, 0, keys);
+                    rows.Add(row);
+                    existingByKey.Add(row.Key, check.Instance);
+                }
             }
 
             var previousNodes = Nodes.Cast<TreeNode>().ToList();
@@ -411,7 +422,15 @@ namespace AutoDLWatch
                 .Select(node => (string)node.Tag), StringComparer.Ordinal);
             string selectedTag = TagOf(SelectedNode);
             string topTag = TagOf(TopNode);
+            bool selectionChanged = false;
+            var nextKeys = new HashSet<string>(rows.Select(row => row.Key), StringComparer.Ordinal);
+            if (selectedKeys.Any(key => !nextKeys.Contains(key)))
+            {
+                selectedKeys.Clear();
+                selectionChanged = true;
+            }
 
+            changingSelection = true;
             BeginUpdate();
             try
             {
@@ -446,29 +465,90 @@ namespace AutoDLWatch
                     }
 
                     TreeNode selectedNode = FindNode(nextNodes, selectedTag);
+                    if (RootKeyOf(selectedNode) == null || !selectedKeys.Contains(RootKeyOf(selectedNode)))
+                        selectedNode = FirstSelectedRoot(nextNodes);
                     if (selectedNode != null)
                         SelectedNode = selectedNode;
+                    else
+                        SelectedNode = null;
                     TreeNode topNode = FindNode(nextNodes, topTag);
                     if (topNode != null)
                         TopNode = topNode;
                 }
+                UpdateSelectionColors();
             }
             finally
             {
                 EndUpdate();
+                changingSelection = false;
             }
+            if (selectionChanged)
+                RaiseSelectionChanged();
         }
 
         internal HostStock SelectedMarketHost
         {
             get
             {
-                TreeNode row = SelectedNode;
-                if (row != null && row.Parent != null)
-                    row = row.Parent;
-                string key = TagOf(row);
+                if (selectedKeys.Count != 1)
+                    return null;
+                string key = selectedKeys.First();
                 HostStock host;
                 return key != null && marketByKey.TryGetValue(key, out host) ? host : null;
+            }
+        }
+
+        internal ExistingInstance[] SelectedExistingInstances
+        {
+            get
+            {
+                if (selectedKeys.Count == 0 || selectedKeys.Any(key => !existingByKey.ContainsKey(key)))
+                    return new ExistingInstance[0];
+                ExistingInstance[] selected = Nodes.Cast<TreeNode>()
+                    .Where(node => selectedKeys.Contains(TagOf(node)))
+                    .Select(node => existingByKey[TagOf(node)])
+                    .ToArray();
+                return selected.Length == selectedKeys.Count ? selected : new ExistingInstance[0];
+            }
+        }
+
+        internal void ClearSelection()
+        {
+            if (selectedKeys.Count == 0 && SelectedNode == null)
+                return;
+            bool changed = selectedKeys.Count > 0;
+            selectedKeys.Clear();
+            changingSelection = true;
+            try
+            {
+                SelectedNode = null;
+                UpdateSelectionColors();
+            }
+            finally
+            {
+                changingSelection = false;
+            }
+            if (changed)
+                RaiseSelectionChanged();
+        }
+
+        protected override void OnAfterSelect(TreeViewEventArgs e)
+        {
+            base.OnAfterSelect(e);
+            if (changingSelection || e.Action != TreeViewAction.ByKeyboard || e.Node == null)
+                return;
+
+            string key = RootKeyOf(e.Node);
+            if (key == null || !marketByKey.ContainsKey(key) && !existingByKey.ContainsKey(key))
+                return;
+
+            bool changed = selectedKeys.Count != 1 || !selectedKeys.Contains(key);
+            selectedKeys.Clear();
+            selectedKeys.Add(key);
+            if (changed)
+            {
+                UpdateSelectionColors();
+                RaiseSelectionChanged();
             }
         }
 
@@ -485,7 +565,48 @@ namespace AutoDLWatch
                     if (hit.Node != null)
                     {
                         Focus();
-                        SelectedNode = hit.Node;
+                        string key = RootKeyOf(hit.Node);
+                        if (key != null && (marketByKey.ContainsKey(key) || existingByKey.ContainsKey(key)))
+                        {
+                            bool controlPressed = (message.WParam.ToInt64() & MkControl) != 0;
+                            bool changed;
+                            if (controlPressed)
+                            {
+                                if (!selectedKeys.Add(key))
+                                    selectedKeys.Remove(key);
+                                changed = true;
+                            }
+                            else
+                            {
+                                changed = selectedKeys.Count != 1 || !selectedKeys.Contains(key);
+                                selectedKeys.Clear();
+                                selectedKeys.Add(key);
+                            }
+
+                            changingSelection = true;
+                            try
+                            {
+                                if (selectedKeys.Count == 0)
+                                    SelectedNode = null;
+                                else if (!selectedKeys.Contains(key))
+                                    SelectedNode = FirstSelectedRoot(Nodes.Cast<TreeNode>());
+                                else
+                                    SelectedNode = hit.Node;
+                                UpdateSelectionColors();
+                            }
+                            finally
+                            {
+                                changingSelection = false;
+                            }
+                            if (changed)
+                                RaiseSelectionChanged();
+                        }
+                        return;
+                    }
+                    if (message.Msg == WmLeftButtonDown)
+                    {
+                        Focus();
+                        ClearSelection();
                         return;
                     }
                 }
@@ -511,7 +632,10 @@ namespace AutoDLWatch
                 String.IsNullOrWhiteSpace(stock.Name) ? "主机编号未知" : stock.Name.Trim()
             };
             if (isExisting)
+            {
+                parts.Insert(0, "已有实例");
                 parts.Add(Available(instance.Name));
+            }
             parts.Add("空闲 " + stock.IdleCards.ToString(CultureInfo.CurrentCulture) + " 张");
             decimal? price = isExisting ? stock.InstanceHourlyTotal : stock.ListedHourlyPerCard;
             if (price.HasValue)
@@ -575,6 +699,41 @@ namespace AutoDLWatch
                     return child;
             }
             return null;
+        }
+
+        private static string RootKeyOf(TreeNode node)
+        {
+            while (node != null && node.Parent != null)
+                node = node.Parent;
+            return TagOf(node);
+        }
+
+        private TreeNode FirstSelectedRoot(IEnumerable<TreeNode> nodes)
+        {
+            foreach (TreeNode node in nodes)
+            {
+                if (selectedKeys.Contains(TagOf(node)))
+                    return node;
+            }
+            return null;
+        }
+
+        private void UpdateSelectionColors()
+        {
+            foreach (TreeNode node in Nodes)
+            {
+                bool selected = selectedKeys.Contains(TagOf(node));
+                node.BackColor = selected ? SystemColors.Highlight : Color.Empty;
+                node.ForeColor = selected ? SystemColors.HighlightText : Color.Empty;
+            }
+            Invalidate();
+        }
+
+        private void RaiseSelectionChanged()
+        {
+            EventHandler handler = SelectionChanged;
+            if (handler != null)
+                handler(this, EventArgs.Empty);
         }
 
         private int Pixels(int logical)
